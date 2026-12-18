@@ -182,4 +182,42 @@ router.get(
   })
 );
 
+/**
+ * @openapi
+ * /api/repositories/{repoId}/tests/history/{suggestionId}:
+ *   get:
+ *     tags: [Automated Test Suggestions]
+ *     summary: Get a specific test suggestion report
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - in: path
+ *         name: suggestionId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: Test suggestion detail
+ */
+router.get(
+  '/history/:suggestionId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('test_suggestions')
+      .select('*')
+      .eq('id', req.params.suggestionId)
+      .eq('repository_id', repo.id)
+      .maybeSingle();
+
+    if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+    if (!data) throw new AppError('Test suggestion report not found.', 404, 'TEST_SUGGESTION_NOT_FOUND');
+    return sendSuccess(res, data);
+  })
+);
+
 export default router;

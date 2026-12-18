@@ -164,6 +164,60 @@ router.get(
 /**
  * @openapi
  * /api/repositories/{repoId}:
+ *   patch:
+ *     tags: [Repositories]
+ *     summary: Update repository default branch or description
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               defaultBranch:
+ *                 type: string
+ *               description:
+ *                 type: string
+ *     responses:
+ *       200:
+ *         description: Repository updated
+ */
+router.patch(
+  '/:repoId',
+  requireAuth,
+  validate(
+    z.object({
+      defaultBranch: z.string().min(1).optional(),
+      description: z.string().max(500).optional(),
+    })
+  ),
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const patch = {};
+    if (req.body.defaultBranch !== undefined) patch.default_branch = req.body.defaultBranch;
+    if (req.body.description !== undefined) patch.description = req.body.description;
+
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('repositories')
+      .update(patch)
+      .eq('id', repo.id)
+      .select('*')
+      .single();
+
+    if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+    return sendSuccess(res, data, 'Repository updated');
+  })
+);
+
+/**
+ * @openapi
+ * /api/repositories/{repoId}:
  *   delete:
  *     tags: [Repositories]
  *     summary: Delete a connected repository and all associated analysis data

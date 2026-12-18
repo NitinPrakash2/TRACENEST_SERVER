@@ -19,6 +19,7 @@ export const env = {
   },
 
   firebase: {
+    webApiKey: process.env.FIREBASE_WEB_API_KEY || '',
     serviceAccountJson: process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '',
     projectId: process.env.FIREBASE_PROJECT_ID || '',
     clientEmail: process.env.FIREBASE_CLIENT_EMAIL || '',
@@ -60,6 +61,7 @@ export function getConfigStatus() {
       env.firebase.serviceAccountJson ||
         (env.firebase.projectId && env.firebase.clientEmail && env.firebase.privateKey)
     ),
+    firebaseWebApiKey: Boolean(env.firebase.webApiKey),
     githubOAuth: Boolean(env.github.clientId && env.github.clientSecret),
     encryptionKey: /^[0-9a-fA-F]{64}$/.test(env.security.tokenEncryptionKey),
     aiProvider: Boolean(env.ai.apiKey),

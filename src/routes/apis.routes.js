@@ -191,6 +191,113 @@ router.get(
 
 /**
  * @openapi
+ * /api/repositories/{repoId}/apis/frontend-links:
+ *   get:
+ *     tags: [API Intelligence]
+ *     summary: List all discovered Frontend <-> Backend API integrations
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: Frontend to API integration links
+ */
+router.get(
+  '/frontend-links',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('api_frontend_links')
+      .select(
+        'id, raw_url, http_method, client_type, line_number, confidence, repo_files!api_frontend_links_frontend_file_id_fkey(path), api_endpoints(id, method, path, handler_name)'
+      )
+      .eq('repository_id', repo.id);
+
+    if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+    return sendSuccess(
+      res,
+      (data || []).map((l) => ({
+        id: l.id,
+        rawUrl: l.raw_url,
+        httpMethod: l.http_method,
+        clientType: l.client_type,
+        lineNumber: l.line_number,
+        confidence: Number(l.confidence),
+        frontendFilePath: l.repo_files?.path || null,
+        endpoint: l.api_endpoints || null,
+      }))
+    );
+  })
+);
+
+/**
+ * @openapi
+ * /api/repositories/{repoId}/apis/dependencies:
+ *   get:
+ *     tags: [API Intelligence]
+ *     summary: Get full API dependency map (Endpoint -> File -> Middlewares -> DB Models -> Frontend Consumers)
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: API dependency map
+ */
+router.get(
+  '/dependencies',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+
+    const [{ data: endpoints = [] }, { data: feLinks = [] }, { data: modelLinks = [] }] = await Promise.all([
+      supabase
+        .from('api_endpoints')
+        .select('id, method, path, handler_name, middlewares, auth_required, start_line, repo_files!api_endpoints_file_id_fkey(path)')
+        .eq('repository_id', repo.id),
+      supabase
+        .from('api_frontend_links')
+        .select('endpoint_id, raw_url, client_type, repo_files!api_frontend_links_frontend_file_id_fkey(path)')
+        .eq('repository_id', repo.id),
+      supabase
+        .from('api_model_links')
+        .select('endpoint_id, access_type, db_models(id, name, orm_type)')
+        .eq('repository_id', repo.id),
+    ]);
+
+    const result = (endpoints || []).map((ep) => ({
+      id: ep.id,
+      method: ep.method,
+      path: ep.path,
+      handlerName: ep.handler_name,
+      filePath: ep.repo_files?.path || null,
+      startLine: ep.start_line,
+      authRequired: ep.auth_required,
+      middlewares: ep.middlewares,
+      databaseModels: (modelLinks || [])
+        .filter((ml) => ml.endpoint_id === ep.id && ml.db_models)
+        .map((ml) => ({ ...ml.db_models, accessType: ml.access_type })),
+      frontendConsumers: (feLinks || [])
+        .filter((fl) => fl.endpoint_id === ep.id)
+        .map((fl) => ({
+          filePath: fl.repo_files?.path || null,
+          rawUrl: fl.raw_url,
+          clientType: fl.client_type,
+        })),
+    }));
+
+    return sendSuccess(res, result);
+  })
+);
+
+/**
+ * @openapi
  * /api/repositories/{repoId}/apis/{endpointId}:
  *   get:
  *     tags: [API Intelligence]

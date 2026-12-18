@@ -182,4 +182,42 @@ router.get(
   })
 );
 
+/**
+ * @openapi
+ * /api/repositories/{repoId}/prs/history/{analysisId}:
+ *   get:
+ *     tags: [Pull Request Intelligence]
+ *     summary: Get a specific pull request analysis report
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - in: path
+ *         name: analysisId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: PR analysis report detail
+ */
+router.get(
+  '/history/:analysisId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('pr_analyses')
+      .select('*')
+      .eq('id', req.params.analysisId)
+      .eq('repository_id', repo.id)
+      .maybeSingle();
+
+    if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+    if (!data) throw new AppError('PR analysis not found.', 404, 'PR_ANALYSIS_NOT_FOUND');
+    return sendSuccess(res, data);
+  })
+);
+
 export default router;

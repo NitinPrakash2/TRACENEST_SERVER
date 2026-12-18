@@ -272,4 +272,38 @@ router.get(
   })
 );
 
+/**
+ * @openapi
+ * /api/repositories/{repoId}/assistant/conversations/{conversationId}:
+ *   delete:
+ *     tags: [AI Codebase Assistant]
+ *     summary: Delete an AI assistant conversation and its messages
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - in: path
+ *         name: conversationId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: Conversation deleted
+ */
+router.delete(
+  '/conversations/:conversationId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+    await supabase
+      .from('ai_conversations')
+      .delete()
+      .eq('id', req.params.conversationId)
+      .eq('repository_id', repo.id);
+    return sendSuccess(res, { deleted: true, id: req.params.conversationId }, 'Conversation deleted');
+  })
+);
+
 export default router;

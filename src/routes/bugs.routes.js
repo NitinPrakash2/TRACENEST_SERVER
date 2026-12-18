@@ -219,4 +219,76 @@ router.get(
   })
 );
 
+/**
+ * @openapi
+ * /api/repositories/{repoId}/bugs/{investigationId}:
+ *   get:
+ *     tags: [Bug Investigation]
+ *     summary: Get a specific bug investigation report
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - in: path
+ *         name: investigationId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: Bug investigation detail
+ */
+router.get(
+  '/:investigationId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+    const { data, error } = await supabase
+      .from('bug_investigations')
+      .select('*')
+      .eq('id', req.params.investigationId)
+      .eq('repository_id', repo.id)
+      .maybeSingle();
+
+    if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+    if (!data) throw new AppError('Bug investigation not found.', 404, 'INVESTIGATION_NOT_FOUND');
+    return sendSuccess(res, data);
+  })
+);
+
+/**
+ * @openapi
+ * /api/repositories/{repoId}/bugs/{investigationId}:
+ *   delete:
+ *     tags: [Bug Investigation]
+ *     summary: Delete a bug investigation report
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - in: path
+ *         name: investigationId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: Deleted
+ */
+router.delete(
+  '/:investigationId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+    await supabase
+      .from('bug_investigations')
+      .delete()
+      .eq('id', req.params.investigationId)
+      .eq('repository_id', repo.id);
+    return sendSuccess(res, { deleted: true, id: req.params.investigationId }, 'Bug investigation deleted');
+  })
+);
+
 export default router;

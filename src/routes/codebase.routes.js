@@ -163,6 +163,150 @@ router.get(
 
 /**
  * @openapi
+ * /api/repositories/{repoId}/codebase/entry-points:
+ *   get:
+ *     tags: [Codebase Intelligence]
+ *     summary: Identify entry points and most-imported (high-centrality) modules
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: Entry points and important modules
+ */
+router.get(
+  '/entry-points',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+
+    const [{ data: files = [] }, { data: deps = [] }] = await Promise.all([
+      supabase
+        .from('repo_files')
+        .select('id, path, name, role, language, loc, is_entry_point')
+        .eq('repository_id', repo.id),
+      supabase
+        .from('file_dependencies')
+        .select('target_file_id')
+        .eq('repository_id', repo.id)
+        .not('target_file_id', 'is', null),
+    ]);
+
+    const inboundCounts = new Map();
+    for (const d of deps || []) {
+      inboundCounts.set(d.target_file_id, (inboundCounts.get(d.target_file_id) || 0) + 1);
+    }
+
+    const entryPoints = (files || []).filter((f) => f.is_entry_point);
+    const importantModules = (files || [])
+      .map((f) => ({ ...f, importedByCount: inboundCounts.get(f.id) || 0 }))
+      .filter((f) => f.importedByCount > 0)
+      .sort((a, b) => b.importedByCount - a.importedByCount)
+      .slice(0, 15);
+
+    return sendSuccess(res, { entryPoints, importantModules });
+  })
+);
+
+/**
+ * @openapi
+ * /api/repositories/{repoId}/codebase/symbols:
+ *   get:
+ *     tags: [Codebase Intelligence]
+ *     summary: Search discovered functions, classes, and methods across the repository
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - in: query
+ *         name: search
+ *         schema: { type: string }
+ *       - in: query
+ *         name: kind
+ *         schema: { type: string, enum: [function, class, method] }
+ *       - in: query
+ *         name: exportedOnly
+ *         schema: { type: boolean }
+ *     responses:
+ *       200:
+ *         description: Discovered symbols
+ */
+router.get(
+  '/symbols',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+
+    let query = supabase
+      .from('code_symbols')
+      .select('id, name, kind, start_line, end_line, params, is_exported, repo_files!code_symbols_file_id_fkey(path)')
+      .eq('repository_id', repo.id)
+      .order('name', { ascending: true })
+      .limit(200);
+
+    if (req.query.search) query = query.ilike('name', `%${String(req.query.search)}%`);
+    if (req.query.kind) query = query.eq('kind', String(req.query.kind));
+    if (req.query.exportedOnly === 'true') query = query.eq('is_exported', true);
+
+    const { data, error } = await query;
+    if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+
+    return sendSuccess(
+      res,
+      (data || []).map((s) => ({
+        ...s,
+        filePath: s.repo_files?.path || null,
+        repo_files: undefined,
+      }))
+    );
+  })
+);
+
+/**
+ * @openapi
+ * /api/repositories/{repoId}/codebase/files/{fileId}/content:
+ *   get:
+ *     tags: [Codebase Intelligence]
+ *     summary: View indexed source code content of a file
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - in: path
+ *         name: fileId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: File content
+ */
+router.get(
+  '/files/:fileId/content',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+    const { data: file, error } = await supabase
+      .from('repo_files')
+      .select('id, path, language, loc, content')
+      .eq('id', req.params.fileId)
+      .eq('repository_id', repo.id)
+      .maybeSingle();
+
+    if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+    if (!file) throw new AppError('File not found.', 404, 'FILE_NOT_FOUND');
+    return sendSuccess(res, file);
+  })
+);
+
+/**
+ * @openapi
  * /api/repositories/{repoId}/codebase/dependency-graph:
  *   get:
  *     tags: [Codebase Intelligence]

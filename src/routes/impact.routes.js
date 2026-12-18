@@ -191,4 +191,38 @@ router.get(
   })
 );
 
+/**
+ * @openapi
+ * /api/repositories/{repoId}/impact/reports/{reportId}:
+ *   delete:
+ *     tags: [Change Impact Analysis]
+ *     summary: Delete a change impact report
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - in: path
+ *         name: reportId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: Impact report deleted
+ */
+router.delete(
+  '/reports/:reportId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+    await supabase
+      .from('impact_reports')
+      .delete()
+      .eq('id', req.params.reportId)
+      .eq('repository_id', repo.id);
+    return sendSuccess(res, { deleted: true, id: req.params.reportId }, 'Impact report deleted');
+  })
+);
+
 export default router;
