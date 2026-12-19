@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { getConfigStatus } from '../config/env.js';
+import { getSupabase } from '../config/supabase.js';
+import { asyncHandler } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
 
 const router = Router();
@@ -23,5 +25,44 @@ router.get('/', (_req, res) => {
     config: getConfigStatus(),
   });
 });
+
+/**
+ * @openapi
+ * /api/health/stats:
+ *   get:
+ *     tags: [Health]
+ *     summary: Public aggregate platform stats (for Landing Page — no private repo data exposed)
+ *     security: []
+ *     responses:
+ *       200:
+ *         description: Real aggregate counts from Supabase
+ */
+router.get(
+  '/stats',
+  asyncHandler(async (_req, res) => {
+    const supabase = getSupabase();
+    const [
+      { count: repositories },
+      { count: filesAnalyzed },
+      { count: apisDiscovered },
+      { count: dbModels },
+      { count: connections },
+    ] = await Promise.all([
+      supabase.from('repositories').select('*', { count: 'exact', head: true }),
+      supabase.from('repo_files').select('*', { count: 'exact', head: true }),
+      supabase.from('api_endpoints').select('*', { count: 'exact', head: true }),
+      supabase.from('db_models').select('*', { count: 'exact', head: true }),
+      supabase.from('file_dependencies').select('*', { count: 'exact', head: true }),
+    ]);
+
+    return sendSuccess(res, {
+      repositories: repositories || 0,
+      filesAnalyzed: filesAnalyzed || 0,
+      apisDiscovered: apisDiscovered || 0,
+      dbModels: dbModels || 0,
+      connections: connections || 0,
+    });
+  })
+);
 
 export default router;
