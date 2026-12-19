@@ -154,7 +154,7 @@ router.post(
  * /api/auth/login:
  *   post:
  *     tags: [Auth]
- *     summary: Login with email/password via Firebase REST API to get an idToken for Swagger testing
+ *     summary: Login with email/password via Firebase REST API to get an idToken for testing
  *     security: []
  *     requestBody:
  *       required: true
@@ -208,7 +208,7 @@ router.post(
       idToken: authData.idToken,
       refreshToken: authData.refreshToken,
       expiresIn: authData.expiresIn,
-      note: 'Paste idToken into Swagger Authorize button (without Bearer prefix).',
+      note: 'Paste idToken into Authorize button (without Bearer prefix).',
     }, 'Login successful');
   })
 );

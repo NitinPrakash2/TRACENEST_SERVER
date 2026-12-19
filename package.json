@@ -3,10 +3,11 @@
   "version": "1.0.0",
   "description": "TraceNest - AI-Powered Codebase & Backend Intelligence Platform API",
   "type": "module",
-  "main": "src/server.js",
+  "main": "server.js",
+  
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "node --watch src/server.js",
+    "start": "node server.js",
+    "dev": "node --watch server.js",
     "test": "node --test"
   },
   "engines": {
