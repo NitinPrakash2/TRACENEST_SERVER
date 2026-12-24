@@ -7,6 +7,7 @@ import { asyncHandler, AppError } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
 import { getOwnedRepository } from '../utils/repoAccess.js';
 import { generateGroundedCompletion } from '../services/ai.service.js';
+import { buildVerifiedDatabaseMap } from '../services/databaseMap.service.js';
 
 const router = Router({ mergeParams: true });
 
@@ -19,14 +20,67 @@ async function getRepoContext(supabase, repoId) {
   if (cached && cached.expiresAt > Date.now()) {
     return cached.data;
   }
-  const [{ data: files = [] }, { data: endpoints = [] }, { data: models = [] }, { data: symbols = [] }] =
-    await Promise.all([
-      supabase.from('repo_files').select('id, path, role, language, content').eq('repository_id', repoId),
-      supabase.from('api_endpoints').select('method, path, handler_name, auth_required, start_line, file_id').eq('repository_id', repoId),
-      supabase.from('db_models').select('name, table_name, orm_type, start_line, file_id').eq('repository_id', repoId),
-      supabase.from('code_symbols').select('name, kind, start_line, end_line, file_id').eq('repository_id', repoId),
-    ]);
-  const data = { files: files || [], endpoints: endpoints || [], models: models || [], symbols: symbols || [] };
+  const [
+    { data: files = [] },
+    { data: endpoints = [] },
+    { data: models = [] },
+    { data: symbols = [] },
+    { data: latestPrs = [] },
+    { data: latestImpacts = [] },
+    { data: latestBugs = [] },
+    { data: latestTests = [] },
+    verifiedDbMap,
+  ] = await Promise.all([
+    supabase.from('repo_files').select('id, path, role, language, content').eq('repository_id', repoId),
+    supabase.from('api_endpoints').select('method, path, handler_name, auth_required, start_line, file_id').eq('repository_id', repoId),
+    supabase.from('db_models').select('name, table_name, orm_type, start_line, file_id').eq('repository_id', repoId),
+    supabase.from('code_symbols').select('name, kind, start_line, end_line, file_id').eq('repository_id', repoId),
+    supabase.from('pr_analyses').select('pr_number, title, state, risk_level, change_summary, created_at').eq('repository_id', repoId).order('created_at', { ascending: false }).limit(5),
+    supabase.from('impact_reports').select('input_type, input_payload, risk_level, created_at').eq('repository_id', repoId).order('created_at', { ascending: false }).limit(5),
+    supabase.from('bug_investigations').select('error_message, root_cause_candidates, created_at').eq('repository_id', repoId).order('created_at', { ascending: false }).limit(5),
+    supabase.from('test_suggestions').select('coverage_notes, created_at').eq('repository_id', repoId).order('created_at', { ascending: false }).limit(2),
+    buildVerifiedDatabaseMap(repoId).catch(() => null),
+  ]);
+
+  let latestTestRun = null;
+  for (const row of latestTests || []) {
+    const meta = (row.coverage_notes || []).find((n) => n && typeof n === 'object' && n.__meta);
+    if (meta?.runs?.[0]) {
+      latestTestRun = {
+        framework: meta.framework,
+        summary: meta.runs[0].summary,
+        coverage: meta.runs[0].coverage,
+        executedAt: meta.runs[0].executedAt,
+      };
+      break;
+    }
+  }
+
+  const data = {
+    files: files || [],
+    endpoints: endpoints || [],
+    models: models || [],
+    symbols: symbols || [],
+    latestPrs: latestPrs || [],
+    latestImpacts: (latestImpacts || []).map((i) => ({
+      inputType: i.input_type,
+      target: i.input_payload?.route || i.input_payload?.symbol || (i.input_payload?.filePaths || [])[0] || '',
+      riskLevel: i.risk_level,
+      riskScore: i.input_payload?.riskScore ?? null,
+      riskFormula: i.input_payload?.riskFormula ?? null,
+    })),
+    latestBugs: (latestBugs || []).map((b) => {
+      const m = (b.root_cause_candidates || []).find((c) => c?.__meta) || {};
+      return {
+        error: (b.error_message || '').slice(0, 140),
+        severity: m.severity || null,
+        rootCause: m.rootCause || null,
+        fixStatus: m.fixStatus || 'none',
+      };
+    }),
+    latestTestRun,
+    dbStats: verifiedDbMap?.stats || null,
+  };
   if (repoContextCache.size > 30) repoContextCache.clear();
   repoContextCache.set(repoId, { data, expiresAt: Date.now() + REPO_CONTEXT_TTL_MS });
   return data;
@@ -123,8 +177,18 @@ router.post(
       conversationId = conv.id;
     }
 
-    // Retrieve real repository context (cached 60s for fast multi-turn chats)
-    const { files, endpoints, models, symbols } = await getRepoContext(supabase, repo.id);
+    // Retrieve real repository context (cached 60s for fast multi-turn chats + synced with all upgraded engines)
+    const {
+      files,
+      endpoints,
+      models,
+      symbols,
+      latestPrs,
+      latestImpacts,
+      latestBugs,
+      latestTestRun,
+      dbStats,
+    } = await getRepoContext(supabase, repo.id);
 
     const fileById = new Map((files || []).map((f) => [f.id, f]));
 
@@ -187,11 +251,18 @@ router.post(
 
     const aiRes = await generateGroundedCompletion({
       systemPrompt:
-        'You are TraceNest AI Codebase Assistant. Answer strictly based on the provided repository code snippets, endpoints, and models. Always cite exact file paths and line numbers when available. Clearly separate confirmed facts from suggestions.',
+        'You are TraceNest AI Codebase Assistant. Answer strictly based on the provided live repository code snippets, endpoints, AST-verified database stats, recent PR analyses, impact analysis reports, bug investigations, and regression test run results. Always cite exact file paths and line numbers when available. Clearly separate confirmed facts from suggestions.',
       userPrompt: JSON.stringify({
         repository: repo.full_name,
         question,
         facts,
+        liveIntelligence: {
+          verifiedDbStats: dbStats,
+          latestImpactReports: latestImpacts,
+          latestPullRequestAnalyses: latestPrs,
+          latestBugInvestigations: latestBugs,
+          latestRegressionTestRun: latestTestRun,
+        },
         codeSnippets: contextSnippets,
       }),
     });

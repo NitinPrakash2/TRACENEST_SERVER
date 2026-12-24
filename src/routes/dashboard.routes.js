@@ -4,6 +4,7 @@ import { requireAuth } from '../middleware/auth.middleware.js';
 import { asyncHandler } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
 import { getOwnedRepository } from '../utils/repoAccess.js';
+import { buildVerifiedDatabaseMap } from '../services/databaseMap.service.js';
 
 const router = Router({ mergeParams: true });
 
@@ -43,6 +44,9 @@ router.get(
       { count: aiConversationsCount },
       { data: largeFiles = [] },
       { data: latestJob },
+      { data: latestTestRow },
+      { data: pkgFiles = [] },
+      verifiedDbMap,
     ] = await Promise.all([
       supabase.from('repo_files').select('*', { count: 'exact', head: true }).eq('repository_id', repo.id),
       supabase.from('api_endpoints').select('*', { count: 'exact', head: true }).eq('repository_id', repo.id),
@@ -57,7 +61,33 @@ router.get(
       supabase.from('ai_conversations').select('*', { count: 'exact', head: true }).eq('repository_id', repo.id),
       supabase.from('repo_files').select('path, loc, role').eq('repository_id', repo.id).order('loc', { ascending: false }).limit(5),
       supabase.from('analysis_jobs').select('*').eq('repository_id', repo.id).order('created_at', { ascending: false }).limit(1).maybeSingle(),
+      supabase.from('test_suggestions').select('coverage_notes').eq('repository_id', repo.id).order('created_at', { ascending: false }).limit(3),
+      supabase.from('repo_files').select('path, content').eq('repository_id', repo.id).ilike('path', '%package.json'),
+      buildVerifiedDatabaseMap(repo.id).catch(() => null),
     ]);
+
+    // Verify detected frameworks against actual package.json dependencies (prevents false pills like Prisma)
+    const pkgBlob = (pkgFiles || []).map((f) => f.content || '').join('\n').toLowerCase();
+    const verifiedFrameworks = (repo.frameworks || []).filter((fw) => {
+      const lower = String(fw).toLowerCase();
+      if (lower === 'prisma') return /"prisma"|"@prisma\/client"/.test(pkgBlob);
+      if (lower === 'mongoose') return /"mongoose"/.test(pkgBlob) || !pkgBlob;
+      return true;
+    });
+
+    // Latest real test execution summary (if tests have been run)
+    let latestTestSummary = null;
+    for (const row of latestTestRow || []) {
+      const meta = (row.coverage_notes || []).find((n) => n && typeof n === 'object' && n.__meta);
+      if (meta?.runs?.[0]?.summary) {
+        latestTestSummary = meta.runs[0].summary;
+        break;
+      }
+    }
+
+    const dbModelsCount = verifiedDbMap?.stats?.modelCount ?? (modelsCount || 0);
+    const dbRelsCount = verifiedDbMap?.stats?.relationshipCount ?? (relationshipsCount || 0);
+    const dbArrayRefs = verifiedDbMap?.stats?.arrayRefCount ?? 0;
 
     const testFileCount = repo.architecture_summary?.testFileCount || 0;
     let healthScore = 100;
@@ -83,7 +113,7 @@ router.get(
         fullName: repo.full_name,
         defaultBranch: repo.default_branch,
         languages: repo.languages,
-        frameworks: repo.frameworks,
+        frameworks: verifiedFrameworks,
         fileCount: filesCount || 0,
         totalLoc: repo.total_loc,
         lastAnalyzedAt: repo.last_analyzed_at,
@@ -93,13 +123,15 @@ router.get(
         endpoints: endpointsCount || 0,
         protectedEndpoints: protectedEndpointsCount || 0,
         duplicateEndpoints: duplicateEndpointsCount || 0,
-        dbModels: modelsCount || 0,
-        dbRelationships: relationshipsCount || 0,
+        dbModels: dbModelsCount,
+        dbRelationships: dbRelsCount,
+        dbArrayRefs,
         frontendApiLinks: frontendLinksCount || 0,
         impactReports: impactReportsCount || 0,
         prAnalyses: prAnalysesCount || 0,
         bugInvestigations: bugInvestigationsCount || 0,
         aiConversations: aiConversationsCount || 0,
+        latestTestSummary,
       },
       health: {
         score: healthScore,

@@ -3,6 +3,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getSupabase } from '../config/supabase.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
+import { oauthLimiter } from '../middleware/rateLimit.middleware.js';
 import { validate } from '../middleware/validate.middleware.js';
 import { asyncHandler, AppError } from '../utils/errors.js';
 import { encryptToken } from '../utils/crypto.js';
@@ -36,6 +37,7 @@ const connectTokenSchema = z.object({
  */
 router.get(
   '/oauth/url',
+  oauthLimiter,
   requireAuth,
   asyncHandler(async (req, res) => {
     const state = crypto.randomBytes(24).toString('hex');
@@ -70,6 +72,7 @@ router.get(
  */
 router.get(
   '/callback',
+  oauthLimiter,
   asyncHandler(async (req, res) => {
     const { code, state } = req.query;
     if (!code || !state) {
@@ -139,6 +142,7 @@ router.get(
  */
 router.post(
   '/connect/token',
+  oauthLimiter,
   requireAuth,
   validate(connectTokenSchema),
   asyncHandler(async (req, res) => {

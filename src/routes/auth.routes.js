@@ -4,16 +4,40 @@ import { env } from '../config/env.js';
 import { getFirebaseAuth } from '../config/firebase.js';
 import { getSupabase } from '../config/supabase.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
+import { authLimiter, otpSendLimiter, otpVerifyLimiter } from '../middleware/rateLimit.middleware.js';
 import { validate } from '../middleware/validate.middleware.js';
 import { asyncHandler, AppError } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
+import {
+  consumeVerificationToken,
+  issueOtp,
+  verifyOtpCode,
+} from '../services/otp.service.js';
 
 const router = Router();
+
+const sendOtpSchema = z.object({
+  email: z.string().email(),
+  purpose: z.enum(['signup', 'reset_password']),
+});
+
+const verifyOtpSchema = z.object({
+  email: z.string().email(),
+  otp: z.string().length(6, 'OTP must be 6 digits'),
+  purpose: z.enum(['signup', 'reset_password']),
+});
+
+const resetPasswordSchema = z.object({
+  email: z.string().email(),
+  verificationToken: z.string().min(10),
+  newPassword: z.string().min(6, 'Password must be at least 6 characters'),
+});
 
 const registerSchema = z.object({
   email: z.string().email(),
   password: z.string().min(6, 'Password must be at least 6 characters'),
   displayName: z.string().min(1).max(100).optional(),
+  verificationToken: z.string().min(10).optional(),
 });
 
 const loginSchema = z.object({
@@ -46,8 +70,13 @@ async function firebaseIdentityPost(endpoint, payload) {
   });
   const data = await res.json();
   if (!res.ok) {
+    const rawMsg = data.error?.message || res.statusText;
+    const isInvalidCreds =
+      rawMsg === 'INVALID_LOGIN_CREDENTIALS' ||
+      rawMsg === 'INVALID_PASSWORD' ||
+      rawMsg === 'EMAIL_NOT_FOUND';
     throw new AppError(
-      `Firebase Auth error: ${data.error?.message || res.statusText}`,
+      isInvalidCreds ? 'Invalid email or password' : `Firebase Auth error: ${rawMsg}`,
       401,
       'FIREBASE_AUTH_FAILED'
     );
@@ -83,19 +112,123 @@ async function firebaseIdentityPost(endpoint, payload) {
  *       201:
  *         description: User registered (includes idToken if FIREBASE_WEB_API_KEY is configured)
  */
+/**
+ * @openapi
+ * /api/auth/send-otp:
+ *   post:
+ *     tags: [Auth]
+ *     summary: Send a 6-digit OTP for email signup verification or password reset
+ *     security: []
+ */
+router.post(
+  '/send-otp',
+  otpSendLimiter,
+  validate(sendOtpSchema),
+  asyncHandler(async (req, res) => {
+    const firebaseAuth = getFirebaseAuth();
+    const { email, purpose } = req.body;
+    const normEmail = email.trim().toLowerCase();
+
+    if (purpose === 'signup') {
+      try {
+        await firebaseAuth.getUserByEmail(normEmail);
+        throw new AppError('An account with this email already exists. Please log in instead.', 409, 'EMAIL_EXISTS');
+      } catch (err) {
+        if (err instanceof AppError) throw err;
+        // auth/user-not-found is expected for new signup
+      }
+    } else if (purpose === 'reset_password') {
+      try {
+        await firebaseAuth.getUserByEmail(normEmail);
+      } catch {
+        throw new AppError('No TraceNest account found for this email address.', 404, 'USER_NOT_FOUND');
+      }
+    }
+
+    const result = await issueOtp(normEmail, purpose);
+    return sendSuccess(
+      res,
+      result,
+      result.deliveredViaEmail
+        ? 'Verification OTP sent to your email.'
+        : 'OTP generated (configure GMAIL_USER + GMAIL_APP_PASSWORD in .env for real email delivery).'
+    );
+  })
+);
+
+/**
+ * @openapi
+ * /api/auth/verify-otp:
+ *   post:
+ *     tags: [Auth]
+ *     summary: Verify a 6-digit OTP and issue a short-lived verification token
+ *     security: []
+ */
+router.post(
+  '/verify-otp',
+  otpVerifyLimiter,
+  validate(verifyOtpSchema),
+  asyncHandler(async (req, res) => {
+    const { email, otp, purpose } = req.body;
+    const result = verifyOtpCode(email, otp, purpose);
+    return sendSuccess(res, result, 'OTP verified successfully');
+  })
+);
+
+/**
+ * @openapi
+ * /api/auth/reset-password:
+ *   post:
+ *     tags: [Auth]
+ *     summary: Reset Firebase Auth password after OTP verification
+ *     security: []
+ */
+router.post(
+  '/reset-password',
+  otpVerifyLimiter,
+  validate(resetPasswordSchema),
+  asyncHandler(async (req, res) => {
+    const firebaseAuth = getFirebaseAuth();
+    const { email, verificationToken, newPassword } = req.body;
+    const normEmail = email.trim().toLowerCase();
+
+    consumeVerificationToken(verificationToken, normEmail, 'reset_password');
+
+    let fbUser;
+    try {
+      fbUser = await firebaseAuth.getUserByEmail(normEmail);
+      await firebaseAuth.updateUser(fbUser.uid, { password: newPassword });
+    } catch (err) {
+      throw new AppError(err.message || 'Failed to update password in Firebase.', 400, 'PASSWORD_RESET_FAILED');
+    }
+
+    return sendSuccess(res, { reset: true, email: normEmail }, 'Password updated successfully. You can now log in.');
+  })
+);
+
 router.post(
   '/register',
+  authLimiter,
   validate(registerSchema),
   asyncHandler(async (req, res) => {
     const firebaseAuth = getFirebaseAuth();
-    const { email, password, displayName } = req.body;
+    const { email, password, displayName, verificationToken } = req.body;
+    const normEmail = email.trim().toLowerCase();
+
+    // Enforce OTP verification when verificationToken is supplied
+    let emailVerified = false;
+    if (verificationToken) {
+      consumeVerificationToken(verificationToken, normEmail, 'signup');
+      emailVerified = true;
+    }
 
     let fbUser;
     try {
       fbUser = await firebaseAuth.createUser({
-        email,
+        email: normEmail,
         password,
-        displayName: displayName || email.split('@')[0],
+        displayName: displayName || normEmail.split('@')[0],
+        emailVerified,
       });
     } catch (err) {
       throw new AppError(err.message, 400, 'FIREBASE_REGISTER_FAILED');
@@ -176,6 +309,7 @@ router.post(
  */
 router.post(
   '/login',
+  authLimiter,
   validate(loginSchema),
   asyncHandler(async (req, res) => {
     const authData = await firebaseIdentityPost(
@@ -236,6 +370,7 @@ router.post(
  */
 router.post(
   '/refresh',
+  authLimiter,
   validate(refreshSchema),
   asyncHandler(async (req, res) => {
     const data = await firebaseIdentityPost('https://securetoken.googleapis.com/v1/token', {
