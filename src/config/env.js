@@ -45,7 +45,7 @@ export const env = {
   ai: {
     provider: (process.env.AI_PROVIDER || 'gemini').toLowerCase(),
     apiKey: process.env.AI_API_KEY || '',
-    model: process.env.AI_MODEL || 'gemini-2.0-flash',
+    model: process.env.AI_MODEL || 'gemini-3.8-flash',
   },
 
   analysis: {

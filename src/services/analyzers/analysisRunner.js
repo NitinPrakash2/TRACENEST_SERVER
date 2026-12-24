@@ -22,7 +22,7 @@ import {
   discoverEndpointsInFile,
   linkFrontendCallsToEndpoints,
 } from './apiAnalyzer.js';
-import { discoverDbModelsInFile, linkEndpointsToModels } from './dbAnalyzer.js';
+import { deduplicateDbModels, discoverDbModelsInFile, linkEndpointsToModels } from './dbAnalyzer.js';
 
 async function mapWithConcurrency(items, limit, fn) {
   const results = new Array(items.length);
@@ -307,9 +307,10 @@ export async function runRepositoryAnalysisJob(jobId, repository, userId, branch
         }))
     );
 
+    const uniqueModels = deduplicateDbModels(rawModels);
     const savedModels = await chunkInsert(
       'db_models',
-      rawModels
+      uniqueModels
         .filter((m) => fileIdByPath.has(m.filePath))
         .map((m) => ({
           repository_id: repository.id,

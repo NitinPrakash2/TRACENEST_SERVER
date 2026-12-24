@@ -10,6 +10,28 @@ import { generateGroundedCompletion } from '../services/ai.service.js';
 
 const router = Router({ mergeParams: true });
 
+// Short-lived repo context cache (60s) so consecutive chat turns don't re-download all file contents
+const repoContextCache = new Map();
+const REPO_CONTEXT_TTL_MS = 60 * 1000;
+
+async function getRepoContext(supabase, repoId) {
+  const cached = repoContextCache.get(repoId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+  const [{ data: files = [] }, { data: endpoints = [] }, { data: models = [] }, { data: symbols = [] }] =
+    await Promise.all([
+      supabase.from('repo_files').select('id, path, role, language, content').eq('repository_id', repoId),
+      supabase.from('api_endpoints').select('method, path, handler_name, auth_required, start_line, file_id').eq('repository_id', repoId),
+      supabase.from('db_models').select('name, table_name, orm_type, start_line, file_id').eq('repository_id', repoId),
+      supabase.from('code_symbols').select('name, kind, start_line, end_line, file_id').eq('repository_id', repoId),
+    ]);
+  const data = { files: files || [], endpoints: endpoints || [], models: models || [], symbols: symbols || [] };
+  if (repoContextCache.size > 30) repoContextCache.clear();
+  repoContextCache.set(repoId, { data, expiresAt: Date.now() + REPO_CONTEXT_TTL_MS });
+  return data;
+}
+
 const askSchema = z.object({
   question: z.string().min(3).max(2000),
   conversationId: z.string().uuid().optional(),
@@ -17,13 +39,33 @@ const askSchema = z.object({
 
 function tokenizeQuestion(q) {
   const stop = new Set(['how', 'does', 'what', 'where', 'which', 'this', 'that', 'with', 'from', 'the', 'and', 'for', 'are', 'in', 'is', 'of', 'to', 'a', 'an', 'work', 'project', 'repo']);
-  return [...new Set(
-    q
-      .toLowerCase()
-      .replace(/[^a-z0-9_/.-]+/g, ' ')
-      .split(/\s+/)
-      .filter((t) => t.length >= 3 && !stop.has(t))
-  )];
+  const aliases = {
+    authentication: ['auth', 'login', 'signup', 'jwt', 'token'],
+    authorize: ['auth', 'middleware', 'role'],
+    authorization: ['auth', 'middleware', 'role'],
+    database: ['db', 'model', 'schema', 'sql', 'table'],
+    databases: ['db', 'model', 'schema'],
+    endpoints: ['route', 'router', 'api'],
+    routes: ['route', 'router', 'api'],
+    frontend: ['client', 'page', 'component', 'fetch'],
+    users: ['user', 'auth'],
+    playlists: ['playlist'],
+    search: ['search', 'youtube'],
+  };
+
+  const baseTokens = q
+    .toLowerCase()
+    .replace(/[^a-z0-9_/.-]+/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 3 && !stop.has(t));
+
+  const expanded = new Set(baseTokens);
+  for (const t of baseTokens) {
+    if (aliases[t]) {
+      for (const a of aliases[t]) expanded.add(a);
+    }
+  }
+  return [...expanded];
 }
 
 /**
@@ -81,14 +123,8 @@ router.post(
       conversationId = conv.id;
     }
 
-    // Retrieve real repository context
-    const [{ data: files = [] }, { data: endpoints = [] }, { data: models = [] }, { data: symbols = [] }] =
-      await Promise.all([
-        supabase.from('repo_files').select('id, path, role, language, content').eq('repository_id', repo.id),
-        supabase.from('api_endpoints').select('method, path, handler_name, auth_required, start_line, file_id').eq('repository_id', repo.id),
-        supabase.from('db_models').select('name, table_name, orm_type, start_line, file_id').eq('repository_id', repo.id),
-        supabase.from('code_symbols').select('name, kind, start_line, end_line, file_id').eq('repository_id', repo.id),
-      ]);
+    // Retrieve real repository context (cached 60s for fast multi-turn chats)
+    const { files, endpoints, models, symbols } = await getRepoContext(supabase, repo.id);
 
     const fileById = new Map((files || []).map((f) => [f.id, f]));
 
@@ -269,6 +305,32 @@ router.get(
       .order('created_at', { ascending: true });
 
     return sendSuccess(res, { conversation: conv, messages });
+  })
+);
+
+/**
+ * @openapi
+ * /api/repositories/{repoId}/assistant/conversations:
+ *   delete:
+ *     tags: [AI Codebase Assistant]
+ *     summary: Clear all AI assistant conversations and messages for a repository from DB
+ *     parameters:
+ *       - in: path
+ *         name: repoId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200:
+ *         description: All conversations cleared from database
+ */
+router.delete(
+  '/conversations',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+    await supabase.from('ai_conversations').delete().eq('repository_id', repo.id);
+    return sendSuccess(res, { cleared: true }, 'All chat history cleared from database');
   })
 );
 

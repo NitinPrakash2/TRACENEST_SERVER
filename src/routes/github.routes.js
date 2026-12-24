@@ -99,6 +99,16 @@ router.get(
     );
 
     if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+
+    // If browser expects HTML (coming from frontend button), redirect smoothly back to Settings
+    const accept = String(req.headers.accept || '');
+    if (accept.includes('text/html') && req.query.format !== 'json') {
+      const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
+      return res.redirect(
+        `${frontendUrl}/settings?github=connected&user=${encodeURIComponent(profile.login)}`
+      );
+    }
+
     return sendSuccess(res, {
       connected: true,
       githubUsername: profile.login,

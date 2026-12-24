@@ -327,17 +327,35 @@ router.get(
     const repo = await getOwnedRepository(req.params.repoId, req.user.id);
     const supabase = getSupabase();
 
-    const [{ data: files = [] }, { data: deps = [] }] = await Promise.all([
+    const [{ data: files = [] }, { data: deps = [] }, { data: symbols = [] }] = await Promise.all([
       supabase
         .from('repo_files')
         .select('id, path, name, language, role, loc, is_entry_point, is_test_file')
         .eq('repository_id', repo.id),
       supabase
         .from('file_dependencies')
-        .select('id, source_file_id, target_file_id, target_path, import_type, imported_names, line_number')
+        .select('id, source_file_id, target_file_id, target_path, import_type, imported_names, is_external, line_number')
+        .eq('repository_id', repo.id),
+      supabase
+        .from('code_symbols')
+        .select('file_id, name, kind, start_line, is_exported')
         .eq('repository_id', repo.id)
-        .not('target_file_id', 'is', null),
+        .limit(3000),
     ]);
+
+    const fileById = new Map((files || []).map((f) => [f.id, f]));
+
+    // Group real symbols & exported functions per file
+    const exportsByFile = new Map();
+    const symbolsByFile = new Map();
+    for (const s of symbols || []) {
+      if (!symbolsByFile.has(s.file_id)) symbolsByFile.set(s.file_id, []);
+      symbolsByFile.get(s.file_id).push({ name: s.name, kind: s.kind, line: s.start_line, exported: Boolean(s.is_exported) });
+      if (s.is_exported) {
+        if (!exportsByFile.has(s.file_id)) exportsByFile.set(s.file_id, []);
+        exportsByFile.get(s.file_id).push(s.name);
+      }
+    }
 
     const nodes = (files || []).map((f) => ({
       id: f.id,
@@ -348,21 +366,99 @@ router.get(
       loc: f.loc,
       isEntryPoint: f.is_entry_point,
       isTestFile: f.is_test_file,
+      exports: [...new Set(exportsByFile.get(f.id) || [])].slice(0, 30),
+      symbols: [...new Set((symbolsByFile.get(f.id) || []).map((s) => s.name))].slice(0, 60),
     }));
 
-    const edges = (deps || []).map((d) => ({
-      id: d.id,
-      source: d.source_file_id,
-      target: d.target_file_id,
-      importType: d.import_type,
-      importedNames: d.imported_names,
-      lineNumber: d.line_number,
-    }));
+    // Deduplicate resolved internal edges by (source, target) and classify real relationship type
+    const edgeMap = new Map();
+    const unresolvedEdges = [];
+    let duplicateEdgesRemoved = 0;
+
+    for (const d of deps || []) {
+      // Track unresolved local code imports separately — skip static assets (.css, .json, images, fonts)
+      if (!d.target_file_id) {
+        const isStaticAsset = /\.(css|scss|sass|less|json|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|eot|mp3|mp4|pdf)$/i.test(d.target_path || '');
+        if (!d.is_external && !isStaticAsset && d.target_path && (d.target_path.startsWith('.') || d.target_path.startsWith('/') || d.target_path.startsWith('@/'))) {
+          const srcFile = fileById.get(d.source_file_id);
+          unresolvedEdges.push({
+            id: d.id,
+            sourceId: d.source_file_id,
+            sourcePath: srcFile?.path || null,
+            targetPath: d.target_path,
+            importType: d.import_type || 'import',
+            importedNames: Array.isArray(d.imported_names) ? d.imported_names : [],
+            lineNumber: d.line_number || null,
+          });
+        }
+        continue;
+      }
+
+      if (d.source_file_id === d.target_file_id) continue; // skip self-loops
+      const srcFile = fileById.get(d.source_file_id);
+      const tgtFile = fileById.get(d.target_file_id);
+      if (!srcFile || !tgtFile) continue;
+
+      const key = `${d.source_file_id}->${d.target_file_id}`;
+      const names = Array.isArray(d.imported_names) ? d.imported_names.filter(Boolean) : [];
+
+      if (edgeMap.has(key)) {
+        duplicateEdgesRemoved++;
+        const existing = edgeMap.get(key);
+        const merged = [...new Set([...existing.importedNames, ...names])];
+        existing.importedNames = merged;
+        if (d.line_number && (!existing.lineNumber || d.line_number < existing.lineNumber)) {
+          existing.lineNumber = d.line_number;
+        }
+        continue;
+      }
+
+      let relationKind = 'import';
+      if (d.import_type === 'dynamic') relationKind = 'dynamic_import';
+      else if (srcFile.role === 'route' && tgtFile.role === 'middleware') relationKind = 'middleware';
+      else if (srcFile.role === 'route' && tgtFile.role === 'controller') relationKind = 'route_mapping';
+      else if (tgtFile.role === 'model' || /(\/|^)(models?|prisma|db)\//i.test(tgtFile.path)) relationKind = 'db_reference';
+
+      const symLabel = names.length > 0 ? `{ ${names.slice(0, 5).join(', ')}${names.length > 5 ? '…' : ''} }` : d.target_path || tgtFile.name;
+      const reason =
+        relationKind === 'middleware'
+          ? `Route attaches middleware ${symLabel}`
+          : relationKind === 'route_mapping'
+          ? `Route maps handler from ${symLabel}`
+          : relationKind === 'db_reference'
+          ? `References database model/schema ${symLabel}`
+          : relationKind === 'dynamic_import'
+          ? `Dynamically imports ${symLabel}`
+          : `Imports ${symLabel}`;
+
+      edgeMap.set(key, {
+        id: d.id,
+        source: d.source_file_id,
+        target: d.target_file_id,
+        sourcePath: srcFile.path,
+        targetPath: d.target_path || tgtFile.path,
+        resolvedTargetPath: tgtFile.path,
+        importType: d.import_type || 'import',
+        relationKind,
+        importedNames: names,
+        lineNumber: d.line_number || null,
+        reason: d.line_number ? `${reason} at line ${d.line_number}.` : `${reason}.`,
+        verified: true,
+      });
+    }
+
+    const edges = [...edgeMap.values()];
 
     return sendSuccess(res, {
       nodes,
       edges,
-      stats: { nodeCount: nodes.length, edgeCount: edges.length },
+      unresolvedEdges: unresolvedEdges.slice(0, 100),
+      stats: {
+        nodeCount: nodes.length,
+        edgeCount: edges.length,
+        duplicateEdgesRemoved,
+        unresolvedCount: unresolvedEdges.length,
+      },
     });
   })
 );

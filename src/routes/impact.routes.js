@@ -68,17 +68,91 @@ router.post(
     const repo = await getOwnedRepository(req.params.repoId, req.user.id);
     const analysis = await computeImpactAnalysis(repo.id, req.body);
 
+    // Reject non-existent targets instead of creating a misleading "Low Risk" report!
+    if (analysis.matchedSeedCount === 0) {
+      const supabase = getSupabase();
+      let suggestions = [];
+      if (req.body.inputType === 'route') {
+        const { data: eps = [] } = await supabase
+          .from('api_endpoints')
+          .select('method, path')
+          .eq('repository_id', repo.id)
+          .limit(8);
+        suggestions = [...new Set((eps || []).map((e) => e.path))];
+      } else if (req.body.inputType === 'files' || req.body.inputType === 'diff') {
+        const { data: files = [] } = await supabase
+          .from('repo_files')
+          .select('path')
+          .eq('repository_id', repo.id)
+          .limit(8);
+        suggestions = (files || []).map((f) => f.path);
+      } else if (req.body.inputType === 'symbol') {
+        const { data: syms = [] } = await supabase
+          .from('code_symbols')
+          .select('name')
+          .eq('repository_id', repo.id)
+          .eq('is_exported', true)
+          .limit(8);
+        suggestions = [...new Set((syms || []).map((s) => s.name))];
+      }
+
+      const targetLabel =
+        req.body.inputType === 'route'
+          ? req.body.route
+          : req.body.inputType === 'symbol'
+          ? req.body.symbol
+          : (req.body.filePaths || []).join(', ') || 'provided diff';
+
+      throw new AppError(
+        `No matching ${req.body.inputType} "${targetLabel}" was found in ${repo.full_name}. No risk report was created.`,
+        404,
+        'TARGET_NOT_FOUND',
+        { inputType: req.body.inputType, target: targetLabel, suggestions }
+      );
+    }
+
     let aiSummary = null;
     let factsOnly = true;
 
     if (req.body.includeAiSummary) {
+      // Pull short real source snippets of directly affected files so Gemini gives concrete code-grounded advice
+      const supabase = getSupabase();
+      const seedIds = analysis.directlyAffectedFiles.slice(0, 4).map((f) => f.id).filter(Boolean);
+      let codeSnippets = [];
+      if (seedIds.length > 0) {
+        const { data: snippetRows = [] } = await supabase
+          .from('repo_files')
+          .select('path, role, content')
+          .in('id', seedIds);
+        codeSnippets = (snippetRows || []).map((r) => ({
+          path: r.path,
+          role: r.role,
+          snippet: (r.content || '').slice(0, 1400),
+        }));
+      }
+
       const aiRes = await generateGroundedCompletion({
         systemPrompt:
-          'You are TraceNest Impact Analyst. Explain ONLY the provided repository impact facts clearly and concisely. Never invent files, APIs, or models not listed in the facts.',
+          'You are TraceNest Impact Analyst. Analyze ONLY the provided verified handler-level repository facts and code snippets. Respond in clean concise Markdown with sections: ### Blast Radius Summary, ### Verified Impact Evidence, ### Potential vs Excluded Scope, and ### Pre-Merge Checklist. IMPORTANT: Never claim co-located unrelated sibling routes (e.g. /signup, /google) or unused same-file DB models are broken by the target handler. Clearly distinguish confirmed runtime impact from potential auth-dependent impact. Never invent files, APIs, or models not in the input.',
         userPrompt: JSON.stringify({
           repository: repo.full_name,
           input: req.body,
-          facts: analysis,
+          riskLevel: analysis.riskLevel,
+          riskScore: analysis.riskScore,
+          riskFormula: analysis.riskFormula,
+          scoreBreakdown: analysis.scoreBreakdown,
+          directDependencies: analysis.directDependencies,
+          transitiveDependencies: analysis.transitiveDependencies,
+          upstreamConsumers: analysis.upstreamConsumers,
+          authenticationDependents: analysis.authenticationDependents,
+          confirmedImpactedApis: analysis.impactedApis,
+          authDependentRouteCount: analysis.authDependentRoutes?.length || 0,
+          excludedCoLocatedRoutes: (analysis.coLocatedRoutes || []).map((r) => `${r.method} ${r.path}`),
+          confirmedDbModels: analysis.impactedModels,
+          excludedUnusedSameFileModels: (analysis.coLocatedUnusedModels || []).map((m) => m.name),
+          frontendCallers: analysis.impactedFrontend,
+          dependencyChains: analysis.dependencyChains,
+          codeSnippets,
         }),
       });
       if (aiRes.available && aiRes.text) {
@@ -99,6 +173,18 @@ router.post(
           route: req.body.route,
           symbol: req.body.symbol,
           hasDiff: Boolean(req.body.diffText),
+          // Handler-level precision metadata stored in existing JSONB (no migration needed)
+          riskScore: analysis.riskScore,
+          riskFormula: analysis.riskFormula,
+          scoreBreakdown: analysis.scoreBreakdown,
+          dependencyChains: analysis.dependencyChains,
+          directDependencies: analysis.directDependencies,
+          transitiveDependencies: analysis.transitiveDependencies,
+          upstreamConsumers: analysis.upstreamConsumers,
+          authenticationDependents: analysis.authenticationDependents,
+          coLocatedRoutes: analysis.coLocatedRoutes,
+          coLocatedUnusedModels: analysis.coLocatedUnusedModels,
+          authDependentCount: analysis.authDependentRoutes?.length || 0,
         },
         directly_affected_files: analysis.directlyAffectedFiles,
         indirectly_affected_files: analysis.indirectlyAffectedFiles,

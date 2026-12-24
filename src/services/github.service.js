@@ -160,9 +160,9 @@ export async function getRepositoryFileContent(owner, repo, filePath, ref = 'mai
   return '';
 }
 
-export async function listPullRequests(owner, repo, { state = 'open', perPage = 20 } = {}, token = '') {
+export async function listPullRequests(owner, repo, { state = 'all', perPage = 30 } = {}, token = '') {
   return githubFetch(
-    `${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls?state=${encodeURIComponent(state)}&per_page=${perPage}`,
+    `${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls?state=${encodeURIComponent(state)}&sort=updated&direction=desc&per_page=${perPage}`,
     { token }
   );
 }
@@ -171,10 +171,44 @@ export async function getPullRequestDetail(owner, repo, prNumber, token = '') {
   return githubFetch(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNumber}`, { token });
 }
 
-export async function getPullRequestFiles(owner, repo, prNumber, token = '') {
-  return githubFetch(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNumber}/files?per_page=100`, {
-    token,
-  });
+export async function getPullRequestFiles(owner, repo, prNumber, token = '', { maxPages = 3 } = {}) {
+  const all = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const chunk = await githubFetch(
+      `${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNumber}/files?per_page=100&page=${page}`,
+      { token }
+    );
+    if (!Array.isArray(chunk) || chunk.length === 0) break;
+    all.push(...chunk);
+    if (chunk.length < 100) break;
+  }
+  return all;
+}
+
+export async function getPullRequestDiff(owner, repo, prNumber, token = '', { maxChars = 120000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), env.github.timeoutMs);
+  const headers = {
+    Accept: 'application/vnd.github.v3.diff',
+    'User-Agent': 'TraceNest-Server',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  try {
+    const res = await fetch(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNumber}`, {
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) return { diff: '', truncated: false };
+    const text = await res.text();
+    const truncated = text.length > maxChars;
+    return { diff: truncated ? text.slice(0, maxChars) : text, truncated };
+  } catch {
+    return { diff: '', truncated: false };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function parseGitHubRepoInput(input) {

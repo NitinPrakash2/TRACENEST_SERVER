@@ -52,44 +52,75 @@ export async function generateGroundedCompletion({ systemPrompt, userPrompt, tem
       };
     }
 
-    // Default: Gemini REST API
-    const model = env.ai.model || 'gemini-2.0-flash';
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent?key=${encodeURIComponent(env.ai.apiKey)}`;
+    // Default: Gemini REST API with 12s per-model timeout and fast fallback chain
+    const primaryModel = env.ai.model || 'gemini-2.5-flash';
+    const candidateModels = [...new Set([primaryModel, 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3.8-flash'])];
+    let lastReason = 'Unknown Gemini API error';
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-        generationConfig: { temperature },
-      }),
-    });
+    for (const model of candidateModels) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model
+      )}:generateContent?key=${encodeURIComponent(env.ai.apiKey)}`;
 
-    const data = await res.json();
-    if (!res.ok) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      let res;
+      let data;
+
+      try {
+        res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+            generationConfig: { temperature },
+          }),
+          signal: controller.signal,
+        });
+        data = await res.json();
+      } catch (err) {
+        lastReason = err.name === 'AbortError' ? `${model} timed out after 12s` : err.message;
+        clearTimeout(timer);
+        continue;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (!res.ok) {
+        lastReason = data.error?.message || `Gemini API returned ${res.status}`;
+        if (res.status === 503 || res.status === 429 || res.status === 404 || /high demand|unavailable/i.test(lastReason)) {
+          continue;
+        }
+        return {
+          available: false,
+          provider: 'gemini',
+          model,
+          text: null,
+          reason: lastReason,
+        };
+      }
+
+      const text =
+        data.candidates?.[0]?.content?.parts
+          ?.map((p) => p.text)
+          .filter(Boolean)
+          .join('\n') || '';
+
       return {
-        available: false,
+        available: true,
         provider: 'gemini',
         model,
-        text: null,
-        reason: data.error?.message || `Gemini API returned ${res.status}`,
+        text,
       };
     }
 
-    const text =
-      data.candidates?.[0]?.content?.parts
-        ?.map((p) => p.text)
-        .filter(Boolean)
-        .join('\n') || '';
-
     return {
-      available: true,
+      available: false,
       provider: 'gemini',
-      model,
-      text,
+      model: primaryModel,
+      text: null,
+      reason: lastReason,
     };
   } catch (err) {
     return {
