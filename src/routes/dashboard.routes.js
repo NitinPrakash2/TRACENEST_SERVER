@@ -5,6 +5,7 @@ import { asyncHandler } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
 import { getOwnedRepository } from '../utils/repoAccess.js';
 import { buildVerifiedDatabaseMap } from '../services/databaseMap.service.js';
+import { detectFrameworksFromPackageJson } from '../services/analyzers/fileClassifier.js';
 import { getOrSetCache } from '../services/cache.service.js';
 
 const router = Router({ mergeParams: true });
@@ -68,14 +69,30 @@ router.get(
       buildVerifiedDatabaseMap(repo.id).catch(() => null),
     ]);
 
-    // Verify detected frameworks against actual package.json dependencies (prevents false pills like Prisma)
-    const pkgBlob = (pkgFiles || []).map((f) => f.content || '').join('\n').toLowerCase();
-    const verifiedFrameworks = (repo.frameworks || []).filter((fw) => {
+    // Dynamically detect & verify complete tech stack using shared analyzer detector
+    const detectedFromPkg = new Set();
+    for (const f of pkgFiles || []) {
+      for (const fw of detectFrameworksFromPackageJson(f.content || '')) {
+        detectedFromPkg.add(fw);
+      }
+    }
+
+    const frameworkSet = new Set(detectedFromPkg);
+    for (const fw of repo.frameworks || []) {
       const lower = String(fw).toLowerCase();
-      if (lower === 'prisma') return /"prisma"|"@prisma\/client"/.test(pkgBlob);
-      if (lower === 'mongoose') return /"mongoose"/.test(pkgBlob) || !pkgBlob;
-      return true;
-    });
+      // Remove stale/false Prisma or Mongoose pills when package.json is present and doesn't include them
+      if (detectedFromPkg.size > 0 && (lower === 'prisma' || lower === 'mongoose')) {
+        if (!detectedFromPkg.has(fw)) continue;
+      }
+      frameworkSet.add(fw);
+    }
+
+    // Ensure Node.js appears when backend JS frameworks exist even on older analyses
+    if (frameworkSet.has('Express') || frameworkSet.has('Mongoose') || frameworkSet.has('Fastify') || frameworkSet.has('NestJS')) {
+      frameworkSet.add('Node.js');
+    }
+
+    const verifiedFrameworks = [...frameworkSet];
 
     // Latest real test execution summary (if tests have been run)
     let latestTestSummary = null;

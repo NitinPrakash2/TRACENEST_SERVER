@@ -124,23 +124,71 @@ export function detectFrameworksFromPackageJson(pkgContent) {
   try {
     const pkg = JSON.parse(pkgContent);
     const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
-    if (deps.express) frameworks.add('Express');
-    if (deps.fastify) frameworks.add('Fastify');
-    if (deps['@nestjs/core']) frameworks.add('NestJS');
-    if (deps.koa) frameworks.add('Koa');
-    if (deps.react) frameworks.add('React');
-    if (deps.next) frameworks.add('Next.js');
-    if (deps.vue) frameworks.add('Vue');
-    if (deps['@angular/core']) frameworks.add('Angular');
-    if (deps.mongoose) frameworks.add('Mongoose');
-    if (deps.prisma || deps['@prisma/client']) frameworks.add('Prisma');
-    if (deps.sequelize) frameworks.add('Sequelize');
-    if (deps['@supabase/supabase-js']) frameworks.add('Supabase');
-    if (deps['firebase-admin'] || deps.firebase) frameworks.add('Firebase');
-    if (deps.typescript) frameworks.add('TypeScript');
-    if (deps.tailwindcss) frameworks.add('Tailwind CSS');
-    if (deps.graphql || deps['apollo-server']) frameworks.add('GraphQL');
-    if (deps.jest || deps.vitest || deps.mocha) frameworks.add('Testing Suite');
+    const has = (...names) => names.some((n) => Boolean(deps[n]));
+
+    // Runtime & Backend Frameworks
+    const isNodeBackend =
+      Boolean(pkg.engines?.node) ||
+      has('express', 'fastify', '@nestjs/core', 'koa', '@hapi/hapi', 'mongoose', 'pg', 'postgres', 'mysql2', 'sequelize', 'typeorm', 'drizzle-orm', 'nodemon', 'dotenv', 'socket.io', 'ioredis', 'redis', 'nodemailer', 'bcryptjs', 'jsonwebtoken');
+    if (isNodeBackend) frameworks.add('Node.js');
+    if (has('express')) frameworks.add('Express');
+    if (has('fastify')) frameworks.add('Fastify');
+    if (has('@nestjs/core')) frameworks.add('NestJS');
+    if (has('koa')) frameworks.add('Koa');
+    if (has('@hapi/hapi')) frameworks.add('Hapi');
+    if (has('socket.io', 'socket.io-client')) frameworks.add('Socket.io');
+    if (has('graphql', 'apollo-server', '@apollo/server', '@apollo/client')) frameworks.add('GraphQL');
+
+    // Frontend & Build Tools
+    if (has('react')) frameworks.add('React');
+    if (has('next')) frameworks.add('Next.js');
+    if (has('vue')) frameworks.add('Vue');
+    if (has('nuxt')) frameworks.add('Nuxt');
+    if (has('svelte')) frameworks.add('Svelte');
+    if (has('@angular/core')) frameworks.add('Angular');
+    if (has('vite')) frameworks.add('Vite');
+
+    // Languages & Styling
+    if (has('typescript')) frameworks.add('TypeScript');
+    if (has('tailwindcss')) frameworks.add('Tailwind CSS');
+    if (has('bootstrap', 'react-bootstrap')) frameworks.add('Bootstrap');
+    if (has('sass', 'node-sass')) frameworks.add('Sass');
+
+    // Databases, ORMs & Caching
+    if (has('mongoose')) frameworks.add('Mongoose');
+    if (has('mongodb') && !has('mongoose')) frameworks.add('MongoDB');
+    if (has('prisma', '@prisma/client')) frameworks.add('Prisma');
+    if (has('sequelize')) frameworks.add('Sequelize');
+    if (has('typeorm')) frameworks.add('TypeORM');
+    if (has('drizzle-orm')) frameworks.add('Drizzle');
+    if (has('pg', 'postgres')) frameworks.add('PostgreSQL');
+    if (has('mysql2', 'mysql')) frameworks.add('MySQL');
+    if (has('sqlite3', 'better-sqlite3')) frameworks.add('SQLite');
+    if (has('redis', 'ioredis')) frameworks.add('Redis');
+    if (has('@supabase/supabase-js')) frameworks.add('Supabase');
+
+    // Auth, Payments, AI & Cloud
+    if (has('firebase-admin', 'firebase')) frameworks.add('Firebase');
+    if (has('jsonwebtoken', 'jose')) frameworks.add('JWT');
+    if (has('@clerk/nextjs', '@clerk/clerk-react')) frameworks.add('Clerk');
+    if (has('stripe')) frameworks.add('Stripe');
+    if (has('razorpay')) frameworks.add('Razorpay');
+    if (has('openai')) frameworks.add('OpenAI');
+    if (has('@google/generative-ai', '@google/genai')) frameworks.add('Gemini AI');
+    if (has('cloudinary')) frameworks.add('Cloudinary');
+    if (has('nodemailer')) frameworks.add('Nodemailer');
+
+    // State Management
+    if (has('redux', '@reduxjs/toolkit', 'react-redux')) frameworks.add('Redux');
+    if (has('zustand')) frameworks.add('Zustand');
+    if (has('@tanstack/react-query', 'react-query')) frameworks.add('React Query');
+
+    // Testing
+    if (has('jest')) frameworks.add('Jest');
+    if (has('vitest')) frameworks.add('Vitest');
+    if (has('mocha')) frameworks.add('Mocha');
+    if (has('playwright', '@playwright/test')) frameworks.add('Playwright');
+    if (has('cypress')) frameworks.add('Cypress');
   } catch {
     // ignore malformed package.json
   }
