@@ -1,7 +1,12 @@
 import { getSupabase } from '../config/supabase.js';
 import { AppError } from './errors.js';
+import { isValidUuid } from './sanitize.js';
 
 export async function getOwnedRepository(repoId, userId) {
+  if (!isValidUuid(repoId)) {
+    throw new AppError('Invalid repository ID format.', 400, 'INVALID_REPO_ID');
+  }
+
   const supabase = getSupabase();
   const { data: repo, error } = await supabase
     .from('repositories')

@@ -4,6 +4,8 @@ import { requireAuth } from '../middleware/auth.middleware.js';
 import { asyncHandler, AppError } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
 import { getOwnedRepository } from '../utils/repoAccess.js';
+import { sanitizeSearchPattern } from '../utils/sanitize.js';
+import { getOrSetCache } from '../services/cache.service.js';
 
 const router = Router({ mergeParams: true });
 
@@ -57,15 +59,18 @@ router.get(
   requireAuth,
   asyncHandler(async (req, res) => {
     const repo = await getOwnedRepository(req.params.repoId, req.user.id);
-    const supabase = getSupabase();
-    const { data, error } = await supabase
-      .from('repo_files')
-      .select('id, path, language, role, loc, is_entry_point')
-      .eq('repository_id', repo.id)
-      .order('path', { ascending: true });
+    const payload = await getOrSetCache(res, `tn:repo:${repo.id}:codebase:tree`, 180, async () => {
+      const supabase = getSupabase();
+      const { data, error } = await supabase
+        .from('repo_files')
+        .select('id, path, language, role, loc, is_entry_point')
+        .eq('repository_id', repo.id)
+        .order('path', { ascending: true });
 
-    if (error) throw new AppError(error.message, 500, 'DB_ERROR');
-    return sendSuccess(res, { tree: buildTree(data || []), totalFiles: (data || []).length });
+      if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+      return { tree: buildTree(data || []), totalFiles: (data || []).length };
+    });
+    return sendSuccess(res, payload);
   })
 );
 
@@ -107,7 +112,10 @@ router.get(
 
     if (req.query.language) query = query.eq('language', String(req.query.language));
     if (req.query.role) query = query.eq('role', String(req.query.role));
-    if (req.query.search) query = query.ilike('path', `%${String(req.query.search)}%`);
+    if (req.query.search) {
+      const safeSearch = sanitizeSearchPattern(req.query.search);
+      if (safeSearch) query = query.ilike('path', `%${safeSearch}%`);
+    }
 
     const { data, error } = await query;
     if (error) throw new AppError(error.message, 500, 'DB_ERROR');
@@ -249,7 +257,10 @@ router.get(
       .order('name', { ascending: true })
       .limit(200);
 
-    if (req.query.search) query = query.ilike('name', `%${String(req.query.search)}%`);
+    if (req.query.search) {
+      const safeSearch = sanitizeSearchPattern(req.query.search);
+      if (safeSearch) query = query.ilike('name', `%${safeSearch}%`);
+    }
     if (req.query.kind) query = query.eq('kind', String(req.query.kind));
     if (req.query.exportedOnly === 'true') query = query.eq('is_exported', true);
 
@@ -325,7 +336,8 @@ router.get(
   requireAuth,
   asyncHandler(async (req, res) => {
     const repo = await getOwnedRepository(req.params.repoId, req.user.id);
-    const supabase = getSupabase();
+    const payload = await getOrSetCache(res, `tn:repo:${repo.id}:codebase:dep-graph`, 180, async () => {
+      const supabase = getSupabase();
 
     const [{ data: files = [] }, { data: deps = [] }, { data: symbols = [] }] = await Promise.all([
       supabase
@@ -449,7 +461,7 @@ router.get(
 
     const edges = [...edgeMap.values()];
 
-    return sendSuccess(res, {
+    return {
       nodes,
       edges,
       unresolvedEdges: unresolvedEdges.slice(0, 100),
@@ -459,7 +471,9 @@ router.get(
         duplicateEdgesRemoved,
         unresolvedCount: unresolvedEdges.length,
       },
+    };
     });
+    return sendSuccess(res, payload);
   })
 );
 

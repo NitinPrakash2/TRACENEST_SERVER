@@ -5,6 +5,7 @@ import { asyncHandler } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
 import { getOwnedRepository } from '../utils/repoAccess.js';
 import { buildVerifiedDatabaseMap } from '../services/databaseMap.service.js';
+import { getOrSetCache } from '../services/cache.service.js';
 
 const router = Router({ mergeParams: true });
 
@@ -28,7 +29,8 @@ router.get(
   requireAuth,
   asyncHandler(async (req, res) => {
     const repo = await getOwnedRepository(req.params.repoId, req.user.id);
-    const supabase = getSupabase();
+    const payload = await getOrSetCache(res, `tn:repo:${repo.id}:dashboard`, 120, async () => {
+      const supabase = getSupabase();
 
     const [
       { count: filesCount },
@@ -107,7 +109,7 @@ router.get(
     }
     healthScore = Math.max(0, healthScore);
 
-    return sendSuccess(res, {
+    return {
       repository: {
         id: repo.id,
         fullName: repo.full_name,
@@ -139,7 +141,9 @@ router.get(
         insights: healthInsights,
       },
       latestAnalysisJob: latestJob || null,
+    };
     });
+    return sendSuccess(res, payload);
   })
 );
 

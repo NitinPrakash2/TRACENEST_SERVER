@@ -1,0 +1,74 @@
+services:
+  - type: web
+    name: tracenest-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /api/health/ready
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAME_SITE
+        value: none
+      - key: CLUSTER_WORKERS
+        value: "1"
+      - key: JOB_QUEUE_CONCURRENCY
+        value: "2"
+      - key: AUTO_BACKUP_ENABLED
+        value: "true"
+      - key: BACKUP_INTERVAL_HOURS
+        value: "24"
+      - key: BACKUP_RETENTION_COUNT
+        value: "14"
+      - key: API_TIMEOUT_MS
+        value: "30000"
+      - key: API_LONG_TIMEOUT_MS
+        value: "90000"
+      - key: OTEL_SERVICE_NAME
+        value: tracenest-server
+      - key: OTEL_SLOW_SPAN_MS
+        value: "1000"
+      - key: AI_PROVIDER
+        value: gemini
+      - key: AI_MODEL
+        value: gemini-2.5-flash
+      # Set these secret/URL values in the Render Dashboard:
+      - key: CORS_ORIGIN
+        sync: false
+      - key: API_BASE_URL
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: FIREBASE_WEB_API_KEY
+        sync: false
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      - key: FIREBASE_CLIENT_EMAIL
+        sync: false
+      - key: FIREBASE_PRIVATE_KEY
+        sync: false
+      - key: TOKEN_ENCRYPTION_KEY
+        sync: false
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_CALLBACK_URL
+        sync: false
+      - key: AI_API_KEY
+        sync: false
+      - key: GMAIL_USER
+        sync: false
+      - key: GMAIL_APP_PASSWORD
+        sync: false
+      - key: ADMIN_EMAILS
+        sync: false
+      - key: REDIS_URL
+        sync: false

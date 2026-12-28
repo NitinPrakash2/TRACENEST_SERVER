@@ -52,6 +52,11 @@ export const env = {
     maxFiles: toInt(process.env.ANALYSIS_MAX_FILES, 500),
     maxFileBytes: toInt(process.env.ANALYSIS_MAX_FILE_BYTES, 250000),
   },
+
+  redis: {
+    url: process.env.REDIS_URL || '',
+    defaultTtlSeconds: toInt(process.env.REDIS_CACHE_TTL_SECONDS, 120),
+  },
 };
 
 export function getConfigStatus() {
@@ -65,5 +70,6 @@ export function getConfigStatus() {
     githubOAuth: Boolean(env.github.clientId && env.github.clientSecret),
     encryptionKey: /^[0-9a-fA-F]{64}$/.test(env.security.tokenEncryptionKey),
     aiProvider: Boolean(env.ai.apiKey),
+    redis: Boolean(env.redis.url),
   };
 }

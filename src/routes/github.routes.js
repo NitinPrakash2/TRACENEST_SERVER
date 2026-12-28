@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
+import { env } from '../config/env.js';
 import { getSupabase } from '../config/supabase.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
 import { oauthLimiter } from '../middleware/rateLimit.middleware.js';
@@ -18,8 +19,56 @@ import {
 
 const router = Router();
 
-// Short-lived in-memory OAuth state map (state -> { userId, expiresAt })
-const pendingOAuthStates = new Map();
+// Stateless HMAC-SHA256 signed OAuth state token (works across all replicas with zero server memory!)
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const EPHEMERAL_STATE_KEY = crypto.randomBytes(32).toString('hex');
+
+function getOAuthStateSecret() {
+  return env.security.tokenEncryptionKey || env.github.clientSecret || EPHEMERAL_STATE_KEY;
+}
+
+function signOAuthState(userId) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      uid: userId,
+      exp: Date.now() + OAUTH_STATE_TTL_MS,
+      nonce: crypto.randomBytes(12).toString('hex'),
+    }),
+    'utf8'
+  ).toString('base64url');
+
+  const sig = crypto
+    .createHmac('sha256', getOAuthStateSecret())
+    .update(payload)
+    .digest('base64url');
+
+  return `${payload}.${sig}`;
+}
+
+function verifyOAuthState(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [payload, sig] = token.split('.');
+  if (!payload || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getOAuthStateSecret())
+    .update(payload)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!parsed?.uid || !parsed?.exp || parsed.exp < Date.now()) return null;
+    return { userId: parsed.uid };
+  } catch {
+    return null;
+  }
+}
 
 const connectTokenSchema = z.object({
   accessToken: z.string().min(10, 'Valid GitHub Personal Access Token is required'),
@@ -40,11 +89,7 @@ router.get(
   oauthLimiter,
   requireAuth,
   asyncHandler(async (req, res) => {
-    const state = crypto.randomBytes(24).toString('hex');
-    pendingOAuthStates.set(state, {
-      userId: req.user.id,
-      expiresAt: Date.now() + 10 * 60 * 1000,
-    });
+    const state = signOAuthState(req.user.id);
     const url = buildGitHubOAuthUrl(state);
     return sendSuccess(res, { url, state });
   })
@@ -79,9 +124,8 @@ router.get(
       throw new AppError('Missing code or state parameter.', 400, 'INVALID_CALLBACK');
     }
 
-    const entry = pendingOAuthStates.get(String(state));
-    pendingOAuthStates.delete(String(state));
-    if (!entry || entry.expiresAt < Date.now()) {
+    const entry = verifyOAuthState(String(state));
+    if (!entry) {
       throw new AppError('OAuth state is invalid or expired.', 400, 'INVALID_OAUTH_STATE');
     }
 

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getSupabase } from '../config/supabase.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
+import { requireMinRole } from '../middleware/rbac.middleware.js';
 import { validate } from '../middleware/validate.middleware.js';
 import { asyncHandler, AppError } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
@@ -12,6 +13,8 @@ import {
   parseGitHubRepoInput,
 } from '../services/github.service.js';
 import { runRepositoryAnalysisJob } from '../services/analyzers/analysisRunner.js';
+import { invalidateRepoCache } from '../services/cache.service.js';
+import { enqueueJob } from '../services/jobQueue.service.js';
 
 const router = Router();
 
@@ -54,6 +57,7 @@ const analyzeSchema = z.object({
 router.post(
   '/',
   requireAuth,
+  requireMinRole('developer'),
   validate(importRepoSchema),
   asyncHandler(async (req, res) => {
     const { owner, name } = parseGitHubRepoInput(req.body.repository);
@@ -101,9 +105,12 @@ router.post(
       if (jobError) throw new AppError(jobError.message, 500, 'DB_ERROR');
       job = createdJob;
 
-      // Dispatch asynchronous analysis without blocking HTTP response
-      setImmediate(() => {
-        runRepositoryAnalysisJob(job.id, repo, req.user.id, branch);
+      // Enqueue analysis in background worker pool (bounded concurrency + retries)
+      enqueueJob({
+        type: 'repo_analysis',
+        label: `Analyze ${repo.full_name} (${branch})`,
+        handler: () => runRepositoryAnalysisJob(job.id, repo, req.user.id, branch),
+        maxAttempts: 2,
       });
     }
 
@@ -190,6 +197,7 @@ router.get(
 router.patch(
   '/:repoId',
   requireAuth,
+  requireMinRole('developer'),
   validate(
     z.object({
       defaultBranch: z.string().min(1).optional(),
@@ -211,6 +219,7 @@ router.patch(
       .single();
 
     if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+    await invalidateRepoCache(repo.id);
     return sendSuccess(res, data, 'Repository updated');
   })
 );
@@ -233,10 +242,12 @@ router.patch(
 router.delete(
   '/:repoId',
   requireAuth,
+  requireMinRole('developer'),
   asyncHandler(async (req, res) => {
     const repo = await getOwnedRepository(req.params.repoId, req.user.id);
     const supabase = getSupabase();
     await supabase.from('repositories').delete().eq('id', repo.id);
+    await invalidateRepoCache(repo.id);
     return sendSuccess(res, { deleted: true, id: repo.id }, 'Repository deleted');
   })
 );
@@ -267,6 +278,7 @@ router.delete(
 router.post(
   '/:repoId/analyze',
   requireAuth,
+  requireMinRole('developer'),
   validate(analyzeSchema),
   asyncHandler(async (req, res) => {
     const repo = await getOwnedRepository(req.params.repoId, req.user.id);
@@ -287,9 +299,13 @@ router.post(
       .single();
 
     if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+    await invalidateRepoCache(repo.id);
 
-    setImmediate(() => {
-      runRepositoryAnalysisJob(job.id, repo, req.user.id, branch);
+    enqueueJob({
+      type: 'repo_analysis',
+      label: `Analyze ${repo.full_name} (${branch})`,
+      handler: () => runRepositoryAnalysisJob(job.id, repo, req.user.id, branch),
+      maxAttempts: 2,
     });
 
     return sendSuccess(res, job, 'Analysis job queued', 202);

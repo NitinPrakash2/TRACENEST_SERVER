@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { env } from '../../config/env.js';
 import { getSupabase } from '../../config/supabase.js';
+import { invalidateRepoCache } from '../cache.service.js';
 import { logger } from '../../utils/logger.js';
 import {
   getFileContentBySha,
@@ -405,6 +406,7 @@ export async function runRepositoryAnalysisJob(jobId, repository, userId, branch
       },
       'Repository analysis completed successfully.'
     );
+    await invalidateRepoCache(repository.id);
   } catch (err) {
     logger.error(`Analysis job ${jobId} failed: ${err.message}`, err.stack);
     await updateJob(

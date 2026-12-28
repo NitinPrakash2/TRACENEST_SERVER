@@ -4,10 +4,17 @@ import { env } from '../config/env.js';
 import { getFirebaseAuth } from '../config/firebase.js';
 import { getSupabase } from '../config/supabase.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
+import { requireRole, ROLE_PERMISSIONS, ROLES } from '../middleware/rbac.middleware.js';
 import { authLimiter, otpSendLimiter, otpVerifyLimiter } from '../middleware/rateLimit.middleware.js';
 import { validate } from '../middleware/validate.middleware.js';
 import { asyncHandler, AppError } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
+import {
+  clearAuthCookies,
+  parseCookies,
+  REFRESH_TOKEN_COOKIE,
+  setAuthCookies,
+} from '../utils/cookies.js';
 import {
   consumeVerificationToken,
   issueOtp,
@@ -46,7 +53,11 @@ const loginSchema = z.object({
 });
 
 const refreshSchema = z.object({
-  refreshToken: z.string().min(10),
+  refreshToken: z.string().min(10).optional(),
+});
+
+const sessionCookieSchema = z.object({
+  idToken: z.string().min(10),
 });
 
 const updateProfileSchema = z.object({
@@ -170,7 +181,7 @@ router.post(
   validate(verifyOtpSchema),
   asyncHandler(async (req, res) => {
     const { email, otp, purpose } = req.body;
-    const result = verifyOtpCode(email, otp, purpose);
+    const result = await verifyOtpCode(email, otp, purpose);
     return sendSuccess(res, result, 'OTP verified successfully');
   })
 );
@@ -192,7 +203,7 @@ router.post(
     const { email, verificationToken, newPassword } = req.body;
     const normEmail = email.trim().toLowerCase();
 
-    consumeVerificationToken(verificationToken, normEmail, 'reset_password');
+    await consumeVerificationToken(verificationToken, normEmail, 'reset_password');
 
     let fbUser;
     try {
@@ -218,7 +229,7 @@ router.post(
     // Enforce OTP verification when verificationToken is supplied
     let emailVerified = false;
     if (verificationToken) {
-      consumeVerificationToken(verificationToken, normEmail, 'signup');
+      await consumeVerificationToken(verificationToken, normEmail, 'signup');
       emailVerified = true;
     }
 
@@ -265,6 +276,10 @@ router.post(
       } catch {
         tokens = null;
       }
+    }
+
+    if (tokens?.idToken) {
+      setAuthCookies(res, { idToken: tokens.idToken, refreshToken: tokens.refreshToken });
     }
 
     return sendSuccess(
@@ -337,6 +352,11 @@ router.post(
 
     if (error) throw new AppError(error.message, 500, 'DB_ERROR');
 
+    setAuthCookies(res, {
+      idToken: authData.idToken,
+      refreshToken: authData.refreshToken,
+    });
+
     return sendSuccess(res, {
       user,
       idToken: authData.idToken,
@@ -373,9 +393,18 @@ router.post(
   authLimiter,
   validate(refreshSchema),
   asyncHandler(async (req, res) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const refreshToken = req.body.refreshToken || cookies[REFRESH_TOKEN_COOKIE];
+    if (!refreshToken) {
+      throw new AppError('Missing refresh token.', 401, 'REFRESH_TOKEN_MISSING');
+    }
     const data = await firebaseIdentityPost('https://securetoken.googleapis.com/v1/token', {
       grant_type: 'refresh_token',
-      refresh_token: req.body.refreshToken,
+      refresh_token: refreshToken,
+    });
+    setAuthCookies(res, {
+      idToken: data.id_token,
+      refreshToken: data.refresh_token,
     });
     return sendSuccess(res, {
       idToken: data.id_token,
@@ -385,6 +414,44 @@ router.post(
     }, 'Token refreshed');
   })
 );
+
+/**
+ * @openapi
+ * /api/auth/session:
+ *   post:
+ *     tags: [Auth]
+ *     summary: Exchange a verified Firebase ID token (e.g. from Google/GitHub popup) for HttpOnly secure cookies
+ *     security: []
+ */
+router.post(
+  '/session',
+  authLimiter,
+  validate(sessionCookieSchema),
+  asyncHandler(async (req, res) => {
+    const firebaseAuth = getFirebaseAuth();
+    let decoded;
+    try {
+      decoded = await firebaseAuth.verifyIdToken(req.body.idToken);
+    } catch {
+      throw new AppError('Invalid or expired Firebase ID token.', 401, 'INVALID_TOKEN');
+    }
+    setAuthCookies(res, { idToken: req.body.idToken });
+    return sendSuccess(res, { established: true, uid: decoded.uid }, 'Secure session cookie established');
+  })
+);
+
+/**
+ * @openapi
+ * /api/auth/logout:
+ *   post:
+ *     tags: [Auth]
+ *     summary: Clear HttpOnly authentication cookies
+ *     security: []
+ */
+router.post('/logout', (_req, res) => {
+  clearAuthCookies(res);
+  return sendSuccess(res, { loggedOut: true }, 'Logged out');
+});
 
 /**
  * @openapi
@@ -411,9 +478,68 @@ router.get(
 
     return sendSuccess(res, {
       user: req.user,
+      role: req.userRole,
+      permissions: ROLE_PERMISSIONS[req.userRole] || [],
       githubConnected: Boolean(ghConn),
       githubAccount: ghConn || null,
     });
+  })
+);
+
+/**
+ * @openapi
+ * /api/auth/roles:
+ *   get:
+ *     tags: [Auth]
+ *     summary: List available RBAC roles and their permissions
+ *     responses:
+ *       200:
+ *         description: Role definitions
+ */
+router.get('/roles', requireAuth, (req, res) => {
+  return sendSuccess(res, {
+    currentRole: req.userRole,
+    roles: ROLES,
+    permissions: ROLE_PERMISSIONS,
+  });
+});
+
+/**
+ * @openapi
+ * /api/auth/users/{uid}/role:
+ *   patch:
+ *     tags: [Auth]
+ *     summary: Admin only — update a user's RBAC role via Firebase custom claims
+ *     parameters:
+ *       - in: path
+ *         name: uid
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Role updated
+ *       403:
+ *         description: Forbidden (admin role required)
+ */
+router.patch(
+  '/users/:uid/role',
+  requireAuth,
+  requireRole('admin'),
+  validate(z.object({ role: z.enum(['viewer', 'developer', 'admin']) })),
+  asyncHandler(async (req, res) => {
+    const firebaseAuth = getFirebaseAuth();
+    const { uid } = req.params;
+    const { role } = req.body;
+
+    const userRecord = await firebaseAuth.getUser(uid);
+    const existingClaims = userRecord.customClaims || {};
+    await firebaseAuth.setCustomUserClaims(uid, { ...existingClaims, role });
+
+    return sendSuccess(
+      res,
+      { uid, email: userRecord.email || null, role },
+      `User role updated to "${role}". User must refresh their token/re-login for the claim to apply.`
+    );
   })
 );
 
@@ -478,6 +604,7 @@ router.delete(
     const supabase = getSupabase();
     await supabase.from('users').delete().eq('id', req.user.id);
     await firebaseAuth.deleteUser(req.user.firebase_uid);
+    clearAuthCookies(res);
     return sendSuccess(res, { deleted: true }, 'User account deleted');
   })
 );

@@ -216,8 +216,18 @@ router.post(
       keywords.some((kw) => m.name.toLowerCase().includes(kw) || (m.table_name || '').toLowerCase().includes(kw))
     );
 
+    const symbolsByFile = new Map();
+    for (const s of symbols || []) {
+      let arr = symbolsByFile.get(s.file_id);
+      if (!arr) {
+        arr = [];
+        symbolsByFile.set(s.file_id, arr);
+      }
+      if (arr.length < 5) arr.push(s);
+    }
+
     const citations = scoredFiles.map(({ file }) => {
-      const fileSyms = (symbols || []).filter((s) => s.file_id === file.id).slice(0, 5);
+      const fileSyms = symbolsByFile.get(file.id) || [];
       return {
         filePath: file.path,
         role: file.role,

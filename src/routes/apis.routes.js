@@ -4,6 +4,8 @@ import { requireAuth } from '../middleware/auth.middleware.js';
 import { asyncHandler, AppError } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
 import { getOwnedRepository } from '../utils/repoAccess.js';
+import { sanitizeSearchPattern } from '../utils/sanitize.js';
+import { getOrSetCache } from '../services/cache.service.js';
 
 const router = Router({ mergeParams: true });
 
@@ -30,6 +32,14 @@ const router = Router({ mergeParams: true });
  *       - in: query
  *         name: search
  *         schema: { type: string }
+ *       - in: query
+ *         name: page
+ *         schema: { type: integer, minimum: 1 }
+ *         description: Page number (enables server-side pagination)
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, minimum: 1, maximum: 100 }
+ *         description: Items per page (default 25 when page/limit is provided)
  *     responses:
  *       200:
  *         description: Discovered API endpoints
@@ -39,30 +49,82 @@ router.get(
   requireAuth,
   asyncHandler(async (req, res) => {
     const repo = await getOwnedRepository(req.params.repoId, req.user.id);
-    const supabase = getSupabase();
+    const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+    const page = hasPagination ? Math.max(1, Number.parseInt(req.query.page, 10) || 1) : 1;
+    const limit = hasPagination
+      ? Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 25))
+      : null;
 
-    let query = supabase
-      .from('api_endpoints')
-      .select('*, repo_files!api_endpoints_file_id_fkey(path)')
-      .eq('repository_id', repo.id)
-      .order('path', { ascending: true });
+    const queryKey = JSON.stringify({
+      m: req.query.method || '',
+      a: req.query.authRequired || '',
+      d: req.query.duplicatesOnly || '',
+      s: req.query.search || '',
+      p: hasPagination ? page : 'all',
+      l: hasPagination ? limit : 'all',
+    });
 
-    if (req.query.method) query = query.eq('method', String(req.query.method).toUpperCase());
-    if (req.query.authRequired === 'true') query = query.eq('auth_required', true);
-    if (req.query.authRequired === 'false') query = query.eq('auth_required', false);
-    if (req.query.duplicatesOnly === 'true') query = query.eq('is_duplicate', true);
-    if (req.query.search) query = query.ilike('path', `%${String(req.query.search)}%`);
+    const cachedResult = await getOrSetCache(
+      res,
+      `tn:repo:${repo.id}:apis:${queryKey}`,
+      120,
+      async () => {
+        const supabase = getSupabase();
 
-    const { data, error } = await query;
-    if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+        let query = supabase
+          .from('api_endpoints')
+          .select(
+            '*, repo_files!api_endpoints_file_id_fkey(path)',
+            hasPagination ? { count: 'exact' } : undefined
+          )
+          .eq('repository_id', repo.id)
+          .order('path', { ascending: true })
+          .order('method', { ascending: true });
 
-    const formatted = (data || []).map((ep) => ({
-      ...ep,
-      filePath: ep.repo_files?.path || null,
-      repo_files: undefined,
-    }));
+        if (req.query.method) query = query.eq('method', String(req.query.method).toUpperCase());
+        if (req.query.authRequired === 'true') query = query.eq('auth_required', true);
+        if (req.query.authRequired === 'false') query = query.eq('auth_required', false);
+        if (req.query.duplicatesOnly === 'true') query = query.eq('is_duplicate', true);
+        if (req.query.search) {
+          const safeSearch = sanitizeSearchPattern(req.query.search);
+          if (safeSearch) query = query.ilike('path', `%${safeSearch}%`);
+        }
 
-    return sendSuccess(res, formatted, 'OK', 200, { total: formatted.length });
+        if (hasPagination) {
+          const from = (page - 1) * limit;
+          const to = from + limit - 1;
+          query = query.range(from, to);
+        }
+
+        const { data, error, count } = await query;
+        if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+
+        const items = (data || []).map((ep) => ({
+          ...ep,
+          filePath: ep.repo_files?.path || null,
+          repo_files: undefined,
+        }));
+
+        const total = hasPagination ? count ?? items.length : items.length;
+        const totalPages = hasPagination ? Math.max(1, Math.ceil(total / limit)) : 1;
+
+        return {
+          items,
+          meta: hasPagination
+            ? {
+                total,
+                page,
+                limit,
+                totalPages,
+                hasNextPage: page < totalPages,
+                hasPrevPage: page > 1,
+              }
+            : { total },
+        };
+      }
+    );
+
+    return sendSuccess(res, cachedResult.items, 'OK', 200, cachedResult.meta);
   })
 );
 
@@ -254,43 +316,55 @@ router.get(
   requireAuth,
   asyncHandler(async (req, res) => {
     const repo = await getOwnedRepository(req.params.repoId, req.user.id);
-    const supabase = getSupabase();
+    const result = await getOrSetCache(res, `tn:repo:${repo.id}:apis:dependencies`, 180, async () => {
+      const supabase = getSupabase();
 
-    const [{ data: endpoints = [] }, { data: feLinks = [] }, { data: modelLinks = [] }] = await Promise.all([
-      supabase
-        .from('api_endpoints')
-        .select('id, method, path, handler_name, middlewares, auth_required, start_line, repo_files!api_endpoints_file_id_fkey(path)')
-        .eq('repository_id', repo.id),
-      supabase
-        .from('api_frontend_links')
-        .select('endpoint_id, raw_url, client_type, repo_files!api_frontend_links_frontend_file_id_fkey(path)')
-        .eq('repository_id', repo.id),
-      supabase
-        .from('api_model_links')
-        .select('endpoint_id, access_type, db_models(id, name, orm_type)')
-        .eq('repository_id', repo.id),
-    ]);
+      const [{ data: endpoints = [] }, { data: feLinks = [] }, { data: modelLinks = [] }] = await Promise.all([
+        supabase
+          .from('api_endpoints')
+          .select('id, method, path, handler_name, middlewares, auth_required, start_line, repo_files!api_endpoints_file_id_fkey(path)')
+          .eq('repository_id', repo.id),
+        supabase
+          .from('api_frontend_links')
+          .select('endpoint_id, raw_url, client_type, repo_files!api_frontend_links_frontend_file_id_fkey(path)')
+          .eq('repository_id', repo.id),
+        supabase
+          .from('api_model_links')
+          .select('endpoint_id, access_type, db_models(id, name, orm_type)')
+          .eq('repository_id', repo.id),
+      ]);
 
-    const result = (endpoints || []).map((ep) => ({
-      id: ep.id,
-      method: ep.method,
-      path: ep.path,
-      handlerName: ep.handler_name,
-      filePath: ep.repo_files?.path || null,
-      startLine: ep.start_line,
-      authRequired: ep.auth_required,
-      middlewares: ep.middlewares,
-      databaseModels: (modelLinks || [])
-        .filter((ml) => ml.endpoint_id === ep.id && ml.db_models)
-        .map((ml) => ({ ...ml.db_models, accessType: ml.access_type })),
-      frontendConsumers: (feLinks || [])
-        .filter((fl) => fl.endpoint_id === ep.id)
-        .map((fl) => ({
+      // Pre-index links by endpoint_id for O(1) lookup (eliminates O(N×M) nested filters)
+      const modelsByEndpoint = new Map();
+      for (const ml of modelLinks || []) {
+        if (!ml.db_models) continue;
+        if (!modelsByEndpoint.has(ml.endpoint_id)) modelsByEndpoint.set(ml.endpoint_id, []);
+        modelsByEndpoint.get(ml.endpoint_id).push({ ...ml.db_models, accessType: ml.access_type });
+      }
+
+      const feByEndpoint = new Map();
+      for (const fl of feLinks || []) {
+        if (!feByEndpoint.has(fl.endpoint_id)) feByEndpoint.set(fl.endpoint_id, []);
+        feByEndpoint.get(fl.endpoint_id).push({
           filePath: fl.repo_files?.path || null,
           rawUrl: fl.raw_url,
           clientType: fl.client_type,
-        })),
-    }));
+        });
+      }
+
+      return (endpoints || []).map((ep) => ({
+        id: ep.id,
+        method: ep.method,
+        path: ep.path,
+        handlerName: ep.handler_name,
+        filePath: ep.repo_files?.path || null,
+        startLine: ep.start_line,
+        authRequired: ep.auth_required,
+        middlewares: ep.middlewares,
+        databaseModels: modelsByEndpoint.get(ep.id) || [],
+        frontendConsumers: feByEndpoint.get(ep.id) || [],
+      }));
+    });
 
     return sendSuccess(res, result);
   })

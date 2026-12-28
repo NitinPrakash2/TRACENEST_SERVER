@@ -2,10 +2,12 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getSupabase } from '../config/supabase.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
+import { requireMinRole } from '../middleware/rbac.middleware.js';
 import { validate } from '../middleware/validate.middleware.js';
 import { asyncHandler, AppError } from '../utils/errors.js';
 import { sendSuccess } from '../utils/response.js';
 import { getOwnedRepository } from '../utils/repoAccess.js';
+import { invalidateRepoCache } from '../services/cache.service.js';
 import {
   generateGroundedBugFix,
   investigateBug,
@@ -174,16 +176,25 @@ router.post(
       );
     }
 
-    const updatedContent = file.content.replace(fix.beforeCode, fix.afterCode);
+    const previousContent = file.content;
+    const updatedContent = previousContent.replace(fix.beforeCode, fix.afterCode);
     const { error: fileErr } = await supabase
       .from('repo_files')
       .update({ content: updatedContent })
       .eq('id', file.id);
     if (fileErr) throw new AppError(fileErr.message, 500, 'DB_ERROR');
 
+    await invalidateRepoCache(repo.id);
+
     const updatedCandidates = updateCandidatesMeta(inv.root_cause_candidates, {
       fixStatus: 'applied',
       appliedAt: new Date().toISOString(),
+      rollbackSnapshot: {
+        fileId: file.id,
+        filePath: file.path,
+        previousContent,
+        savedAt: new Date().toISOString(),
+      },
       proposedFix: { ...fix, applied: true },
     });
 
@@ -195,7 +206,11 @@ router.post(
       .single();
 
     if (error) throw new AppError(error.message, 500, 'DB_ERROR');
-    return sendSuccess(res, saved, 'Fix applied to indexed repository snapshot. Run verification tests next.');
+    return sendSuccess(
+      res,
+      saved,
+      'Fix applied with automatic rollback snapshot saved. Run verification tests next.'
+    );
   })
 );
 
@@ -204,11 +219,12 @@ router.post(
  * /api/repositories/{repoId}/bugs/{investigationId}/verify-fix:
  *   post:
  *     tags: [Bug Investigation]
- *     summary: Run related regression tests in isolated sandbox to verify the bug fix
+ *     summary: Run related regression tests in isolated sandbox; automatically rolls back fix if tests fail
  */
 router.post(
   '/:investigationId/verify-fix',
   requireAuth,
+  requireMinRole('developer'),
   asyncHandler(async (req, res) => {
     const repo = await getOwnedRepository(req.params.repoId, req.user.id);
     const supabase = getSupabase();
@@ -221,10 +237,103 @@ router.post(
       .maybeSingle();
     if (!inv) throw new AppError('Bug investigation not found.', 404, 'INVESTIGATION_NOT_FOUND');
 
+    const meta = (inv.root_cause_candidates || []).find((c) => c?.__meta) || {};
+    const snapshot = meta.rollbackSnapshot;
     const verification = await verifyBugFixWithTests(repo.id, inv);
+
+    const failedCount =
+      Number(verification?.summary?.failed ?? verification?.testRun?.summary?.failed ?? 0);
+    const verificationFailed =
+      failedCount > 0 || verification?.fixStatus === 'failed' || verification?.passed === false;
+    const allowAutoRollback = req.body?.autoRollback !== false;
+
+    let autoRolledBack = false;
+    let finalFixStatus = verification.fixStatus;
+    const metaPatch = { verification };
+
+    if (verificationFailed && allowAutoRollback && snapshot?.fileId && typeof snapshot.previousContent === 'string') {
+      const { error: restoreErr } = await supabase
+        .from('repo_files')
+        .update({ content: snapshot.previousContent })
+        .eq('id', snapshot.fileId)
+        .eq('repository_id', repo.id);
+
+      if (!restoreErr) {
+        autoRolledBack = true;
+        finalFixStatus = 'rolled_back';
+        metaPatch.rolledBackAt = new Date().toISOString();
+        metaPatch.rollbackReason = `Automated rollback triggered after verification failed (${failedCount || 1} failing test(s)).`;
+        if (meta.proposedFix) {
+          metaPatch.proposedFix = { ...meta.proposedFix, applied: false };
+        }
+        await invalidateRepoCache(repo.id);
+      }
+    }
+
+    metaPatch.fixStatus = finalFixStatus;
+    const updatedCandidates = updateCandidatesMeta(inv.root_cause_candidates, metaPatch);
+
+    const { data: saved, error } = await supabase
+      .from('bug_investigations')
+      .update({ root_cause_candidates: updatedCandidates })
+      .eq('id', inv.id)
+      .select('*')
+      .single();
+
+    if (error) throw new AppError(error.message, 500, 'DB_ERROR');
+    return sendSuccess(
+      res,
+      { ...saved, autoRolledBack },
+      autoRolledBack
+        ? `Verification failed — automatically rolled back ${snapshot.filePath} to its previous snapshot.`
+        : 'Verification tests completed'
+    );
+  })
+);
+
+/**
+ * @openapi
+ * /api/repositories/{repoId}/bugs/{investigationId}/rollback:
+ *   post:
+ *     tags: [Bug Investigation]
+ *     summary: Manually roll back an applied bug fix to its pre-fix snapshot
+ */
+router.post(
+  '/:investigationId/rollback',
+  requireAuth,
+  requireMinRole('developer'),
+  asyncHandler(async (req, res) => {
+    const repo = await getOwnedRepository(req.params.repoId, req.user.id);
+    const supabase = getSupabase();
+
+    const { data: inv } = await supabase
+      .from('bug_investigations')
+      .select('*')
+      .eq('id', req.params.investigationId)
+      .eq('repository_id', repo.id)
+      .maybeSingle();
+    if (!inv) throw new AppError('Bug investigation not found.', 404, 'INVESTIGATION_NOT_FOUND');
+
+    const meta = (inv.root_cause_candidates || []).find((c) => c?.__meta) || {};
+    const snapshot = meta.rollbackSnapshot;
+    if (!snapshot?.fileId || typeof snapshot.previousContent !== 'string') {
+      throw new AppError('No rollback snapshot is available for this investigation.', 400, 'NO_ROLLBACK_SNAPSHOT');
+    }
+
+    const { error: restoreErr } = await supabase
+      .from('repo_files')
+      .update({ content: snapshot.previousContent })
+      .eq('id', snapshot.fileId)
+      .eq('repository_id', repo.id);
+    if (restoreErr) throw new AppError(restoreErr.message, 500, 'DB_ERROR');
+
+    await invalidateRepoCache(repo.id);
+
     const updatedCandidates = updateCandidatesMeta(inv.root_cause_candidates, {
-      fixStatus: verification.fixStatus,
-      verification,
+      fixStatus: 'rolled_back',
+      rolledBackAt: new Date().toISOString(),
+      rollbackReason: req.body?.reason || 'Manual rollback requested by user.',
+      proposedFix: meta.proposedFix ? { ...meta.proposedFix, applied: false } : undefined,
     });
 
     const { data: saved, error } = await supabase
@@ -235,7 +344,7 @@ router.post(
       .single();
 
     if (error) throw new AppError(error.message, 500, 'DB_ERROR');
-    return sendSuccess(res, saved, 'Verification tests completed');
+    return sendSuccess(res, saved, `Rolled back ${snapshot.filePath} to its previous snapshot.`);
   })
 );
 

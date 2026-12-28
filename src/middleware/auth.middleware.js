@@ -1,6 +1,8 @@
 import { getFirebaseAuth } from '../config/firebase.js';
 import { getSupabase } from '../config/supabase.js';
 import { AppError } from '../utils/errors.js';
+import { ID_TOKEN_COOKIE, parseCookies } from '../utils/cookies.js';
+import { resolveUserRole } from './rbac.middleware.js';
 
 // Short-lived in-memory cache (60s) to avoid remote Firebase + Supabase upsert round-trip on every single request
 const AUTH_CACHE_TTL_MS = 60 * 1000;
@@ -9,23 +11,25 @@ const authCache = new Map();
 export async function requireAuth(req, _res, next) {
   try {
     const authHeader = req.headers.authorization || '';
-    if (!authHeader.startsWith('Bearer ')) {
+    const cookies = parseCookies(req.headers.cookie);
+    const idToken = authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : cookies[ID_TOKEN_COOKIE] || '';
+
+    if (!idToken) {
       throw new AppError(
-        'Missing or invalid Authorization header. Expected: Bearer <firebase_id_token>',
+        'Missing authentication token. Provide an HttpOnly session cookie or Bearer token.',
         401,
         'UNAUTHORIZED'
       );
     }
 
-    const idToken = authHeader.slice(7).trim();
-    if (!idToken) {
-      throw new AppError('Firebase ID token is empty.', 401, 'UNAUTHORIZED');
-    }
-
     // Serve verified user from cache if fresh & token not expired
     const cached = authCache.get(idToken);
     if (cached && cached.expiresAt > Date.now() && cached.tokenExp > Date.now()) {
-      req.user = cached.user;
+      const role = resolveUserRole(cached.user, cached.decoded);
+      req.user = { ...cached.user, role };
+      req.userRole = role;
       req.firebaseToken = cached.decoded;
       return next();
     }
@@ -36,10 +40,11 @@ export async function requireAuth(req, _res, next) {
       decoded = await firebaseAuth.verifyIdToken(idToken);
     } catch (err) {
       authCache.delete(idToken);
+      const isExpired = err?.code === 'auth/id-token-expired' || /expired/i.test(err?.message || '');
       throw new AppError(
-        `Invalid or expired Firebase ID token: ${err.message}`,
+        isExpired ? 'Your session expired. Please log in again.' : 'Invalid authentication token. Please log in again.',
         401,
-        'INVALID_TOKEN'
+        isExpired ? 'TOKEN_EXPIRED' : 'INVALID_TOKEN'
       );
     }
 
@@ -82,7 +87,9 @@ export async function requireAuth(req, _res, next) {
       tokenExp: (decoded.exp || 0) * 1000,
     });
 
-    req.user = user;
+    const role = resolveUserRole(user, decoded);
+    req.user = { ...user, role };
+    req.userRole = role;
     req.firebaseToken = decoded;
     return next();
   } catch (err) {

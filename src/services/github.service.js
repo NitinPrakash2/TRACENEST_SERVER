@@ -2,54 +2,68 @@ import { env } from '../config/env.js';
 import { getSupabase } from '../config/supabase.js';
 import { decryptToken } from '../utils/crypto.js';
 import { AppError } from '../utils/errors.js';
+import { createCircuitBreaker } from '../utils/circuitBreaker.js';
 
 const GITHUB_API_BASE = 'https://api.github.com';
 
+// Trips only on upstream failures/timeouts (never on 404 repo/PR not found)
+const githubBreaker = createCircuitBreaker('github_api', {
+  failureThreshold: 4,
+  resetTimeoutMs: 20_000,
+  shouldTrip: (err) => !(err instanceof AppError && err.statusCode === 404),
+});
+
 async function githubFetch(url, { token = '', method = 'GET', body = null } = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), env.github.timeoutMs);
+  return githubBreaker.execute(async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), env.github.timeoutMs);
 
-  const headers = {
-    Accept: 'application/vnd.github+json',
-    'User-Agent': 'TraceNest-Server',
-    'X-GitHub-Api-Version': '2022-11-28',
-  };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
-  if (body) {
-    headers['Content-Type'] = 'application/json';
-  }
+    const headers = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'TraceNest-Server',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    if (body) {
+      headers['Content-Type'] = 'application/json';
+    }
 
-  try {
-    const res = await fetch(url, {
-      method,
-      headers,
-      body: body ? JSON.stringify(body) : undefined,
-      signal: controller.signal,
-    });
+    try {
+      const res = await fetch(url, {
+        method,
+        headers,
+        body: body ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+      });
 
-    if (!res.ok) {
-      let msg = res.statusText;
-      try {
-        const errJson = await res.json();
-        msg = errJson.message || msg;
-      } catch {
-        // ignore JSON parse error
+      if (!res.ok) {
+        let msg = res.statusText;
+        try {
+          const errJson = await res.json();
+          msg = errJson.message || msg;
+        } catch {
+          // ignore JSON parse error
+        }
+        throw new AppError(
+          `GitHub API error (${res.status}): ${msg}`,
+          res.status === 404 ? 404 : 502,
+          'GITHUB_API_ERROR'
+        );
       }
-      throw new AppError(`GitHub API error (${res.status}): ${msg}`, res.status === 404 ? 404 : 502, 'GITHUB_API_ERROR');
-    }
 
-    return await res.json();
-  } catch (err) {
-    if (err instanceof AppError) throw err;
-    if (err.name === 'AbortError') {
-      throw new AppError('GitHub API request timed out.', 504, 'GITHUB_TIMEOUT');
+      return await res.json();
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      if (err.name === 'AbortError') {
+        throw new AppError('GitHub API request timed out.', 504, 'GITHUB_TIMEOUT');
+      }
+      throw new AppError(`GitHub request failed: ${err.message}`, 502, 'GITHUB_API_ERROR');
+    } finally {
+      clearTimeout(timer);
     }
-    throw new AppError(`GitHub request failed: ${err.message}`, 502, 'GITHUB_API_ERROR');
-  } finally {
-    clearTimeout(timer);
-  }
+  });
 }
 
 export function buildGitHubOAuthUrl(state) {

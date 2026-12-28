@@ -1,4 +1,11 @@
 import { env } from '../config/env.js';
+import { createCircuitBreaker } from '../utils/circuitBreaker.js';
+
+// Fail fast for 30s after 3 consecutive upstream AI provider failures
+const aiBreaker = createCircuitBreaker('ai_provider', {
+  failureThreshold: 3,
+  resetTimeoutMs: 30_000,
+});
 
 export function isAIConfigured() {
   return Boolean(env.ai.apiKey);
@@ -16,7 +23,8 @@ export async function generateGroundedCompletion({ systemPrompt, userPrompt, tem
   }
 
   try {
-    if (env.ai.provider === 'openai') {
+    return await aiBreaker.execute(async () => {
+      if (env.ai.provider === 'openai') {
       const res = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
         headers: {
@@ -115,20 +123,15 @@ export async function generateGroundedCompletion({ systemPrompt, userPrompt, tem
       };
     }
 
-    return {
-      available: false,
-      provider: 'gemini',
-      model: primaryModel,
-      text: null,
-      reason: lastReason,
-    };
+      throw new Error(lastReason);
+    });
   } catch (err) {
     return {
       available: false,
       provider: env.ai.provider,
       model: env.ai.model,
       text: null,
-      reason: `AI provider request failed: ${err.message}`,
+      reason: err?.code === 'CIRCUIT_OPEN' ? err.message : `AI provider request failed: ${err.message}`,
     };
   }
 }

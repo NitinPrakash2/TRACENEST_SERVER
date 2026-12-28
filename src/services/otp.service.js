@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
 import { AppError } from '../utils/errors.js';
 import { logger } from '../utils/logger.js';
+import { cacheDel, cacheGet, cacheSet } from './cache.service.js';
 
 let gmailTransporter = null;
 
@@ -18,12 +19,9 @@ function getGmailTransporter() {
   return { transporter: gmailTransporter, user };
 }
 
-const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const TOKEN_TTL_MS = 10 * 60 * 1000;
+const OTP_TTL_SEC = 10 * 60; // 10 minutes
+const TOKEN_TTL_SEC = 10 * 60;
 const MAX_ATTEMPTS = 5;
-
-const otpStore = new Map(); // key: `${purpose}:${email}` -> { hash, expiresAt, attempts }
-const tokenStore = new Map(); // key: token -> { email, purpose, expiresAt }
 
 function normalizeEmail(email = '') {
   return String(email).trim().toLowerCase();
@@ -33,14 +31,12 @@ function hashOtp(otp, email) {
   return crypto.createHash('sha256').update(`${otp}:${normalizeEmail(email)}`).digest('hex');
 }
 
-function pruneExpired() {
-  const now = Date.now();
-  for (const [k, v] of otpStore.entries()) {
-    if (v.expiresAt <= now) otpStore.delete(k);
-  }
-  for (const [k, v] of tokenStore.entries()) {
-    if (v.expiresAt <= now) tokenStore.delete(k);
-  }
+function otpKey(purpose, email) {
+  return `tn:otp:${purpose}:${normalizeEmail(email)}`;
+}
+
+function tokenKey(token) {
+  return `tn:otp:token:${token}`;
 }
 
 async function sendOtpEmail({ to, otp, purpose }) {
@@ -108,16 +104,19 @@ async function sendOtpEmail({ to, otp, purpose }) {
 }
 
 export async function issueOtp(email, purpose) {
-  pruneExpired();
   const norm = normalizeEmail(email);
   const otp = String(crypto.randomInt(100000, 1000000));
-  const key = `${purpose}:${norm}`;
+  const key = otpKey(purpose, norm);
 
-  otpStore.set(key, {
-    hash: hashOtp(otp, norm),
-    expiresAt: Date.now() + OTP_TTL_MS,
-    attempts: 0,
-  });
+  await cacheSet(
+    key,
+    {
+      hash: hashOtp(otp, norm),
+      expiresAt: Date.now() + OTP_TTL_SEC * 1000,
+      attempts: 0,
+    },
+    OTP_TTL_SEC
+  );
 
   const delivery = await sendOtpEmail({ to: norm, otp, purpose });
   const isProd = process.env.NODE_ENV === 'production';
@@ -125,59 +124,72 @@ export async function issueOtp(email, purpose) {
   return {
     email: norm,
     purpose,
-    expiresInSeconds: Math.round(OTP_TTL_MS / 1000),
+    expiresInSeconds: OTP_TTL_SEC,
     deliveredViaEmail: delivery.delivered,
     // Expose devOtp ONLY when no real email provider sent it in non-production dev mode
     ...(delivery.delivered || isProd ? {} : { devOtp: otp }),
   };
 }
 
-export function verifyOtpCode(email, otp, purpose) {
-  pruneExpired();
+export async function verifyOtpCode(email, otp, purpose) {
   const norm = normalizeEmail(email);
-  const key = `${purpose}:${norm}`;
-  const entry = otpStore.get(key);
+  const key = otpKey(purpose, norm);
+  const cached = await cacheGet(key);
+  const entry = cached?.value;
 
-  if (!entry) {
+  if (!entry || entry.expiresAt <= Date.now()) {
+    await cacheDel(key);
     throw new AppError('OTP expired or not found. Please request a new code.', 400, 'OTP_NOT_FOUND');
   }
   if (entry.attempts >= MAX_ATTEMPTS) {
-    otpStore.delete(key);
+    await cacheDel(key);
     throw new AppError('Too many invalid OTP attempts. Please request a new code.', 429, 'OTP_LOCKED');
   }
 
   const incomingHash = hashOtp(String(otp).trim(), norm);
   if (incomingHash !== entry.hash) {
-    entry.attempts += 1;
+    const nextAttempts = entry.attempts + 1;
+    const remainingSec = Math.max(10, Math.ceil((entry.expiresAt - Date.now()) / 1000));
+    await cacheSet(key, { ...entry, attempts: nextAttempts }, remainingSec);
     throw new AppError(
-      `Invalid OTP. ${MAX_ATTEMPTS - entry.attempts} attempt(s) remaining.`,
+      `Invalid OTP. ${MAX_ATTEMPTS - nextAttempts} attempt(s) remaining.`,
       400,
       'OTP_INVALID'
     );
   }
 
-  otpStore.delete(key);
+  await cacheDel(key);
   const verificationToken = crypto.randomBytes(24).toString('hex');
-  tokenStore.set(verificationToken, {
-    email: norm,
-    purpose,
-    expiresAt: Date.now() + TOKEN_TTL_MS,
-  });
+  await cacheSet(
+    tokenKey(verificationToken),
+    {
+      email: norm,
+      purpose,
+      expiresAt: Date.now() + TOKEN_TTL_SEC * 1000,
+    },
+    TOKEN_TTL_SEC
+  );
 
   return {
     verificationToken,
-    expiresInSeconds: Math.round(TOKEN_TTL_MS / 1000),
+    expiresInSeconds: TOKEN_TTL_SEC,
   };
 }
 
-export function consumeVerificationToken(verificationToken, email, purpose) {
-  pruneExpired();
+export async function consumeVerificationToken(verificationToken, email, purpose) {
   const norm = normalizeEmail(email);
-  const entry = tokenStore.get(verificationToken);
+  const key = tokenKey(verificationToken);
+  const cached = await cacheGet(key);
+  const entry = cached?.value;
 
-  if (!entry || entry.email !== norm || entry.purpose !== purpose) {
-    throw new AppError('Email verification expired or invalid. Please verify OTP again.', 400, 'INVALID_VERIFICATION_TOKEN');
+  if (!entry || entry.expiresAt <= Date.now() || entry.email !== norm || entry.purpose !== purpose) {
+    await cacheDel(key);
+    throw new AppError(
+      'Email verification expired or invalid. Please verify OTP again.',
+      400,
+      'INVALID_VERIFICATION_TOKEN'
+    );
   }
-  tokenStore.delete(verificationToken);
+  await cacheDel(key);
   return true;
 }
