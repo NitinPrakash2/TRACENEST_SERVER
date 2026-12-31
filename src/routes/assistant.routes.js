@@ -15,6 +15,14 @@ const router = Router({ mergeParams: true });
 const repoContextCache = new Map();
 const REPO_CONTEXT_TTL_MS = 60 * 1000;
 
+export function invalidateRepoContextCache(repoId) {
+  if (!repoId) {
+    repoContextCache.clear();
+    return;
+  }
+  repoContextCache.delete(repoId);
+}
+
 async function getRepoContext(supabase, repoId) {
   const cached = repoContextCache.get(repoId);
   if (cached && cached.expiresAt > Date.now()) {

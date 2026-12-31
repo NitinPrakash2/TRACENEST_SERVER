@@ -33,6 +33,7 @@ async function githubFetch(url, { token = '', method = 'GET', body = null } = {}
     try {
       const res = await fetch(url, {
         method,
+        cache: 'no-store',
         headers,
         body: body ? JSON.stringify(body) : undefined,
         signal: controller.signal,
