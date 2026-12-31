@@ -24,32 +24,41 @@ import {
 const router = Router();
 
 const sendOtpSchema = z.object({
-  email: z.string().email(),
+  email: z.string().trim().toLowerCase().email(),
   purpose: z.enum(['signup', 'reset_password']),
 });
 
 const verifyOtpSchema = z.object({
-  email: z.string().email(),
-  otp: z.string().length(6, 'OTP must be 6 digits'),
+  email: z.string().trim().toLowerCase().email(),
+  otp: z.string().trim().regex(/^\d{6}$/, 'OTP must be 6 digits'),
   purpose: z.enum(['signup', 'reset_password']),
 });
 
 const resetPasswordSchema = z.object({
-  email: z.string().email(),
-  verificationToken: z.string().min(10),
-  newPassword: z.string().min(6, 'Password must be at least 6 characters'),
+  email: z.string().trim().toLowerCase().email(),
+  verificationToken: z.string().trim().min(10),
+  newPassword: z
+    .string()
+    .min(6, 'Password must be at least 6 characters')
+    .refine((v) => v.trim().length >= 6, 'Password cannot be blank spaces'),
 });
 
 const registerSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(6, 'Password must be at least 6 characters'),
-  displayName: z.string().min(1).max(100).optional(),
-  verificationToken: z.string().min(10).optional(),
+  email: z.string().trim().toLowerCase().email(),
+  password: z
+    .string()
+    .min(6, 'Password must be at least 6 characters')
+    .refine((v) => v.trim().length >= 6, 'Password cannot be blank spaces'),
+  displayName: z.string().trim().min(1).max(100).optional(),
+  verificationToken: z.string().trim().min(10).optional(),
 });
 
 const loginSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(1),
+  email: z.string().trim().toLowerCase().email(),
+  password: z
+    .string()
+    .min(1, 'Password is required')
+    .refine((v) => v.trim().length > 0, 'Password cannot be blank spaces'),
 });
 
 const refreshSchema = z.object({

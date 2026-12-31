@@ -181,7 +181,8 @@ router.post(
     const { error: fileErr } = await supabase
       .from('repo_files')
       .update({ content: updatedContent })
-      .eq('id', file.id);
+      .eq('id', file.id)
+      .eq('repository_id', repo.id);
     if (fileErr) throw new AppError(fileErr.message, 500, 'DB_ERROR');
 
     await invalidateRepoCache(repo.id);

@@ -215,6 +215,7 @@ router.patch(
       .from('repositories')
       .update(patch)
       .eq('id', repo.id)
+      .eq('user_id', req.user.id)
       .select('*')
       .single();
 
@@ -246,7 +247,11 @@ router.delete(
   asyncHandler(async (req, res) => {
     const repo = await getOwnedRepository(req.params.repoId, req.user.id);
     const supabase = getSupabase();
-    await supabase.from('repositories').delete().eq('id', repo.id);
+    await supabase
+      .from('repositories')
+      .delete()
+      .eq('id', repo.id)
+      .eq('user_id', req.user.id);
     await invalidateRepoCache(repo.id);
     return sendSuccess(res, { deleted: true, id: repo.id }, 'Repository deleted');
   })
