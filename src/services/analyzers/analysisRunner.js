@@ -139,15 +139,74 @@ export async function runRepositoryAnalysisJob(jobId, repository, userId, branch
     const files = fetchedFiles.filter(Boolean);
     const totalLoc = files.reduce((sum, f) => sum + f.loc, 0);
 
-    // Detect frameworks from package.json
+    // Detect frameworks & ecosystems universally across all languages
     const frameworksSet = new Set();
     for (const f of files) {
-      if (f.name === 'package.json') {
-        for (const fw of detectFrameworksFromPackageJson(f.content)) frameworksSet.add(fw);
-      } else if (f.name === 'requirements.txt') {
-        if (/fastapi/i.test(f.content)) frameworksSet.add('FastAPI');
-        if (/django/i.test(f.content)) frameworksSet.add('Django');
-        if (/flask/i.test(f.content)) frameworksSet.add('Flask');
+      const lowerName = f.name.toLowerCase();
+      const body = f.content || '';
+      if (lowerName === 'package.json') {
+        for (const fw of detectFrameworksFromPackageJson(body)) frameworksSet.add(fw);
+      } else if (lowerName === 'requirements.txt' || lowerName === 'pyproject.toml' || lowerName === 'pipfile') {
+        frameworksSet.add('Python');
+        if (/fastapi/i.test(body)) frameworksSet.add('FastAPI');
+        if (/django/i.test(body)) frameworksSet.add('Django');
+        if (/flask/i.test(body)) frameworksSet.add('Flask');
+        if (/pytorch|torch/i.test(body)) frameworksSet.add('PyTorch');
+        if (/tensorflow/i.test(body)) frameworksSet.add('TensorFlow');
+      } else if (lowerName === 'go.mod') {
+        frameworksSet.add('Go');
+        if (/gin-gonic\/gin/i.test(body)) frameworksSet.add('Gin');
+        if (/gofiber\/fiber/i.test(body)) frameworksSet.add('Fiber');
+        if (/labstack\/echo/i.test(body)) frameworksSet.add('Echo');
+      } else if (lowerName === 'cargo.toml') {
+        frameworksSet.add('Rust');
+        if (/axum/i.test(body)) frameworksSet.add('Axum');
+        if (/actix-web/i.test(body)) frameworksSet.add('Actix');
+        if (/tokio/i.test(body)) frameworksSet.add('Tokio');
+      } else if (lowerName === 'pubspec.yaml') {
+        frameworksSet.add('Dart');
+        if (/flutter/i.test(body)) frameworksSet.add('Flutter');
+      } else if (lowerName === 'composer.json') {
+        frameworksSet.add('PHP');
+        if (/laravel\/framework/i.test(body)) frameworksSet.add('Laravel');
+        if (/symfony\//i.test(body)) frameworksSet.add('Symfony');
+      } else if (lowerName === 'gemfile') {
+        frameworksSet.add('Ruby');
+        if (/rails/i.test(body)) frameworksSet.add('Rails');
+        if (/sinatra/i.test(body)) frameworksSet.add('Sinatra');
+      } else if (lowerName === 'package.swift') {
+        frameworksSet.add('Swift');
+        if (/vapor/i.test(body)) frameworksSet.add('Vapor');
+      } else if (lowerName === 'pom.xml') {
+        frameworksSet.add('Java');
+        if (/spring-boot/i.test(body)) frameworksSet.add('Spring Boot');
+      } else if (lowerName.endsWith('.csproj') || lowerName.endsWith('.sln')) {
+        frameworksSet.add('.NET');
+        frameworksSet.add('C#');
+        if (/Microsoft\.AspNetCore/i.test(body)) frameworksSet.add('ASP.NET Core');
+      } else if (lowerName === 'dockerfile' || lowerName.startsWith('docker-compose.')) {
+        frameworksSet.add('Docker');
+      } else if (f.extension === '.kt' || f.extension === '.kts') {
+        frameworksSet.add('Kotlin');
+        if (/\.gradle\.kts$/i.test(f.name)) frameworksSet.add('Gradle');
+        if (/androidx\.compose|@Composable/.test(body)) frameworksSet.add('Jetpack Compose');
+        if (/io\.ktor/.test(body)) frameworksSet.add('Ktor');
+        if (/retrofit2/.test(body)) frameworksSet.add('Retrofit');
+        if (/androidx\.room/.test(body)) frameworksSet.add('Room');
+        if (/dagger\.hilt/.test(body)) frameworksSet.add('Hilt');
+        if (/com\.android\.application|com\.android\.library|import android\./.test(body)) {
+          frameworksSet.add('Android');
+        }
+      } else if (lowerName === 'androidmanifest.xml') {
+        frameworksSet.add('Android');
+      } else if (lowerName === 'build.gradle') {
+        frameworksSet.add('Gradle');
+      } else if (f.extension === '.dart') {
+        frameworksSet.add('Dart');
+        if (/package:flutter/.test(body)) frameworksSet.add('Flutter');
+      } else if (f.extension === '.swift') {
+        frameworksSet.add('Swift');
+        if (/import SwiftUI/.test(body)) frameworksSet.add('SwiftUI');
       }
     }
 
