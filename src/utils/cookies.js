@@ -38,13 +38,13 @@ export function setAuthCookies(res, { idToken, refreshToken } = {}) {
   const secure = isSecureCookie();
   const sameSite = getSameSite();
 
+  // Session cookies (no maxAge) — automatically deleted when Chrome/browser closes
   if (idToken) {
     res.cookie(ID_TOKEN_COOKIE, idToken, {
       httpOnly: true,
       secure,
       sameSite,
       path: '/',
-      maxAge: 60 * 60 * 1000, // 1 hour (matches Firebase ID token TTL)
     });
   }
 
@@ -54,7 +54,6 @@ export function setAuthCookies(res, { idToken, refreshToken } = {}) {
       secure,
       sameSite,
       path: '/api/auth', // scoped strictly to auth routes
-      maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
     });
   }
 }
